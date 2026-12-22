@@ -1,0 +1,41 @@
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Quarkus
+.quarkus/
+quarkus.log
+*.quarkus
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.classpath
+.project
+.settings/
+
+# Environment and local API keys
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets/
+api-keys/
+
+# Runtime state
+state.json
+**/state.json
+*.db
+*.db-*
+staging/
+data/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db

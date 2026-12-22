@@ -1,0 +1,38 @@
+# ADR 0001: Immich Frame Curator architecture
+
+- Status: Accepted
+- Date: 2026-12-22
+
+## Context
+
+The curator selects seasonal photos from an Immich library and exports them to a frame target. It must remain safe to run repeatedly and must not become a second photo library.
+
+## Decisions
+
+### Immich is the single source of truth
+
+Immich owns photo metadata, originals, albums, and deletions. The curator only reads from Immich through a future `ImmichPhotoSource` port. Local storage is limited to staging output and operational state; it never replaces or edits Immich data.
+
+### Pluggable `FrameSink` port
+
+All frame destinations are hidden behind `FrameSink`:
+
+- `sync(FrameBatch batch, boolean dryRun)` exports a batch. With `dryRun = true`, no files or remote state may be changed.
+- `cleanup(Set<String> trackedAssetIds, boolean dryRun)` removes only explicitly supplied asset IDs. A sink must never scan a target and delete everything it finds, and must never perform a bulk clear.
+
+`LocalStagingSink` is the working baseline. It writes selected asset metadata and `manifest.json` to a configurable staging directory. `NoopAuraFrameSink` is a placeholder that performs no network calls.
+
+### Local state tracks self-uploaded IDs for safe cleanup
+
+Local state persists which asset IDs were synced by this curator, per sink, together with cooldown timestamps. Cleanup only receives IDs from that tracked set. This guarantees that manually added files or frame items are not deleted, and that a failed or dry-run export does not mark assets as shown.
+
+### Unofficial Aura sync stays isolated
+
+Aura has no stable public sync API for this project; future unofficial integration may rely on undocumented endpoints or session handling that can change or break. Such integration must live in a separate adapter or sidecar container behind the `FrameSink` contract, never in domain logic, `LocalStagingSink`, or state handling. The core scaffold remains usable through local staging or another sink if Aura integration is unavailable.
+
+## Consequences
+
+- Selection logic and cleanup safety can be tested without Immich or a real frame.
+- Cleanup is conservative: only tracked IDs can be removed.
+- The core stays minimal; storage adapters can be added or replaced independently.
+- Aura-specific risk and credentials remain contained in one optional component.
