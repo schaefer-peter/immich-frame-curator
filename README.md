@@ -31,6 +31,10 @@ Changes go through pull requests. CI runs the tests and build for every pull req
 | `immich.base-url` | `IMMICH_BASE_URL` | `http://localhost:2283` | Immich server URL |
 | `immich.api-key` | `IMMICH_API_KEY` | unset | Read-only Immich API key (`x-api-key`) |
 | `curator.window-days` | `CURATOR_WINDOW_DAYS` | `14` | Seasonal day-of-year window around today |
+| `curator.state-file` | `CURATOR_STATE_FILE` | `./data/state.json` | Local JSON state file |
+| `curator.cooldown-days` | `CURATOR_COOLDOWN_DAYS` | `30` | Days before a shown asset is eligible again |
+| `curator.dedup-window-minutes` | `CURATOR_DEDUP_WINDOW_MINUTES` | `10` | Burst/series grouping window |
+| `curator.max-per-series` | `CURATOR_MAX_PER_SERIES` | `1` | Assets kept per burst group |
 | `curator.batch-size` | `CURATOR_BATCH_SIZE` | `30` | Maximum assets per curation batch |
 | `curator.include-favorites-only` | `CURATOR_INCLUDE_FAVORITES_ONLY` | `false` | Restrict selection to favorites |
 | `curator.exclude-videos` | `CURATOR_EXCLUDE_VIDEOS` | `true` | Exclude video assets |
@@ -38,6 +42,6 @@ Changes go through pull requests. CI runs the tests and build for every pull req
 | `curator.min-height` | `CURATOR_MIN_HEIGHT` | unset | Optional minimum height filter |
 | `curator.staging.directory` | `STAGING_DIR` | `./staging` | Local staging directory |
 
-The Immich integration only reads asset metadata from `POST /api/search/metadata`; image binaries are not downloaded. `SeasonalCuratorService.run(Instant)` uses the configured `FrameSink` in dry-run mode by default.
+The Immich integration only reads asset metadata from `POST /api/search/metadata`; image binaries are not downloaded. `SeasonalCuratorService.run()` uses the injected clock and configured `FrameSink` in dry-run mode by default. Live syncs record `lastShownAt`, `uploadedAssets`, burst deduplication, and cooldown state in the JSON state file.
 
 See [docs/adr/0001-architecture.md](docs/adr/0001-architecture.md) for the architecture decisions.

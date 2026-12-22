@@ -67,7 +67,9 @@ public class LocalStagingSink implements FrameSink {
             StagingManifest manifest = new StagingManifest(
                     StagingManifest.CURRENT_SCHEMA_VERSION, ID, batch.createdAt(), List.copyOf(assetsById.values()));
             writeManifest(manifest);
-            return new FrameSyncResult(ID, false, true, assetIds);
+            Map<String, String> sinkAssetIds = new LinkedHashMap<>();
+            batch.assets().forEach(asset -> sinkAssetIds.put(asset.assetId(), asset.assetId()));
+            return new FrameSyncResult(ID, false, true, assetIds, sinkAssetIds);
         } catch (IOException failure) {
             throw new UncheckedIOException("Failed to write staging manifest in " + stagingDirectory, failure);
         }

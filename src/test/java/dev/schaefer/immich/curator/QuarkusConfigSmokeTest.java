@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import dev.schaefer.immich.curator.adapters.immich.ImmichApiClient;
 import dev.schaefer.immich.curator.adapters.immich.ImmichRestAssetSource;
+import dev.schaefer.immich.curator.application.SeasonalCuratorService;
 import dev.schaefer.immich.curator.application.SeasonalWindowFilter;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.inject.Inject;
@@ -23,10 +24,14 @@ class QuarkusConfigSmokeTest {
     @Inject
     SeasonalWindowFilter filter;
 
+    @Inject
+    SeasonalCuratorService curatorService;
+
     @Test
-    void wiresImmichClientAndConfigMappings() {
+    void wiresImmichClientConfigAndCurationService() {
         assertNotNull(client);
         assertNotNull(source);
         assertNotNull(filter);
+        assertNotNull(curatorService);
     }
 }

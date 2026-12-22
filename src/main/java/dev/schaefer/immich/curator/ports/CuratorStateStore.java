@@ -6,5 +6,5 @@ public interface CuratorStateStore {
 
     CuratorState load();
 
-    void save(CuratorState state);
+    void save(CuratorState state, boolean dryRun);
 }

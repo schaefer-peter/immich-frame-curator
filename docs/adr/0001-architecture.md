@@ -11,7 +11,7 @@ The curator selects seasonal photos from an Immich library and exports them to a
 
 ### Immich is the single source of truth
 
-Immich owns photo metadata, originals, albums, and deletions. The curator only reads from Immich through a future `ImmichPhotoSource` port. Local storage is limited to staging output and operational state; it never replaces or edits Immich data.
+Immich owns photo metadata, originals, albums, and deletions. The curator only reads from Immich through the `ImmichAssetSource` port. Local storage is limited to staging output and operational state; it never replaces or edits Immich data.
 
 ### Pluggable `FrameSink` port
 
@@ -24,7 +24,7 @@ All frame destinations are hidden behind `FrameSink`:
 
 ### Local state tracks self-uploaded IDs for safe cleanup
 
-Local state persists which asset IDs were synced by this curator, per sink, together with cooldown timestamps. Cleanup only receives IDs from that tracked set. This guarantees that manually added files or frame items are not deleted, and that a failed or dry-run export does not mark assets as shown.
+Local state persists `uploadedAssets` (`immichAssetId` -> `sinkAssetId`, `batchId`, `uploadedAt`) together with `lastShownAt` timestamps for cooldown. Cleanup only receives IDs from the uploaded mapping, so future cleanup removes only self-uploaded items. This guarantees that manually added files or frame items are not deleted, and that a failed or dry-run export does not mark assets as shown or overwrite state.
 
 ### Unofficial Aura sync stays isolated
 
