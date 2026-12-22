@@ -8,25 +8,39 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import dev.schaefer.immich.curator.adapters.sink.LocalStagingSink;
 import dev.schaefer.immich.curator.adapters.state.JsonFileStateStore;
 import dev.schaefer.immich.curator.domain.CuratorState;
+import dev.schaefer.immich.curator.domain.FrameAsset;
 import dev.schaefer.immich.curator.domain.FrameBatch;
 import dev.schaefer.immich.curator.domain.ImmichAsset;
 import dev.schaefer.immich.curator.domain.ScoredAsset;
+import dev.schaefer.immich.curator.domain.UploadedAsset;
+import dev.schaefer.immich.curator.ports.CuratorStateStore;
 import dev.schaefer.immich.curator.ports.FrameCleanupResult;
 import dev.schaefer.immich.curator.ports.FrameSink;
 import dev.schaefer.immich.curator.ports.FrameSyncResult;
+import dev.schaefer.immich.curator.ports.FrameUpload;
 import dev.schaefer.immich.curator.ports.ImmichAssetSource;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import tools.jackson.databind.ObjectMapper;
@@ -35,17 +49,13 @@ class SeasonalCuratorServiceTest {
 
     private static final Instant NOW = Instant.parse("2026-12-22T12:00:00Z");
     private static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC);
+    private static final TimeWindowScorer SCORER = (candidates, now) ->
+            candidates.stream().map(asset -> new ScoredAsset(asset, 1.0)).toList();
 
     @TempDir
     Path tempDir;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private final ImmichAssetSource source = () -> List.of(
-            new ImmichAsset(
-                    "asset-a", "IMAGE", "a.jpg", Instant.parse("2025-12-22T10:00:00Z"),
-                    false, false, false, 4000, 3000));
-    private final TimeWindowScorer scorer = (candidates, now) ->
-            candidates.stream().map(asset -> new ScoredAsset(asset, 1.0)).toList();
 
     @Test
     void dryRunLeavesStateAndStagingUntouchedWhileLiveRunPersists() {
@@ -53,7 +63,7 @@ class SeasonalCuratorServiceTest {
         Path stagingDirectory = tempDir.resolve("staging");
         JsonFileStateStore stateStore = new JsonFileStateStore(stateFile, objectMapper);
         LocalStagingSink sink = new LocalStagingSink(stagingDirectory, objectMapper);
-        SeasonalCuratorService service = service(stateStore, sink);
+        SeasonalCuratorService service = service(stateStore, sink, CLOCK, "asset-a");
 
         CuratorRunResult dryRun = service.run(true);
 
@@ -68,7 +78,12 @@ class SeasonalCuratorServiceTest {
         assertTrue(Files.isRegularFile(stagingDirectory.resolve("manifest.json")));
         CuratorState state = stateStore.load();
         assertEquals(NOW, state.lastShownAt().get("asset-a"));
-        assertEquals("asset-a", state.uploadedAssets().get("asset-a").sinkAssetId());
+        assertTrue(state.pendingUploads().isEmpty());
+        assertEquals(1, state.uploadedAssets().size());
+        UploadedAsset uploaded = state.uploadedAssets().get(0);
+        assertEquals("asset-a", uploaded.immichAssetId());
+        assertEquals(LocalStagingSink.ID, uploaded.sinkId());
+        assertEquals("asset-a", uploaded.sinkAssetId());
     }
 
     @Test
@@ -77,7 +92,7 @@ class SeasonalCuratorServiceTest {
         Path stagingDirectory = tempDir.resolve("staging");
         JsonFileStateStore stateStore = new JsonFileStateStore(stateFile, objectMapper);
         BlockingSink sink = new BlockingSink(new LocalStagingSink(stagingDirectory, objectMapper));
-        SeasonalCuratorService service = service(stateStore, sink);
+        SeasonalCuratorService service = service(stateStore, sink, CLOCK, "asset-a");
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
             Future<CuratorRunResult> firstRun = executor.submit(() -> service.run(false));
@@ -90,7 +105,8 @@ class SeasonalCuratorServiceTest {
 
             sink.release.countDown();
             assertTrue(firstRun.get(5, TimeUnit.SECONDS).syncResult().applied());
-            assertEquals("asset-a", stateStore.load().uploadedAssets().get("asset-a").sinkAssetId());
+            assertEquals(
+                    "asset-a", stateStore.load().uploadedAssets().get(0).sinkAssetId());
         } finally {
             sink.release.countDown();
             executor.shutdownNow();
@@ -98,16 +114,187 @@ class SeasonalCuratorServiceTest {
         }
     }
 
-    private SeasonalCuratorService service(JsonFileStateStore stateStore, FrameSink sink) {
+    @Test
+    void corruptStateAbortsBeforeSinkIsCalled() throws IOException {
+        Path stateFile = tempDir.resolve("data/state.json");
+        Files.createDirectories(stateFile.getParent());
+        Files.writeString(stateFile, "{}");
+        JsonFileStateStore stateStore = new JsonFileStateStore(stateFile, objectMapper);
+        RecordingSink sink = new RecordingSink("recording");
+        SeasonalCuratorService service = service(stateStore, sink, CLOCK, "asset-a");
+
+        assertThrows(IllegalStateException.class, () -> service.run(false));
+
+        assertTrue(sink.allUploads.isEmpty());
+        assertEquals("{}", Files.readString(stateFile));
+    }
+
+    @Test
+    void cleanupTargetsOnlyRecordedSinkAssetIdsForThisSink() {
+        JsonFileStateStore stateStore = new JsonFileStateStore(tempDir.resolve("data/state.json"), objectMapper);
+        RecordingSink sink = new RecordingSink("recording");
+        SeasonalCuratorService service = service(stateStore, sink, CLOCK, "asset-a", "asset-b");
+        service.run(false);
+        CuratorState state = stateStore.load();
+        assertEquals(2, state.uploadedAssets().size());
+        UploadedAsset assetARecord = state.uploadedAssets().stream()
+                .filter(asset -> asset.immichAssetId().equals("asset-a"))
+                .findFirst()
+                .orElseThrow();
+        UploadedAsset assetBRecord = state.uploadedAssets().stream()
+                .filter(asset -> asset.immichAssetId().equals("asset-b"))
+                .findFirst()
+                .orElseThrow();
+        sink.addManualItem("manual-asset", "manual-item");
+
+        // Simulate state knowing only about asset-a while asset-b and a manual item exist in the sink.
+        stateStore.save(new CuratorState(state.lastShownAt(), List.of(assetARecord), List.of()), false);
+
+        FrameCleanupResult result = service.cleanup(false);
+
+        assertEquals(List.of(assetARecord.sinkAssetId()), result.removedAssetIds());
+        assertFalse(sink.stored.contains(assetARecord.sinkAssetId()));
+        assertTrue(sink.stored.contains(assetBRecord.sinkAssetId()));
+        assertTrue(sink.stored.contains("manual-item"));
+        assertTrue(stateStore.load().uploadedAssets().isEmpty());
+    }
+
+    @Test
+    void cleanupDryRunAndFailureLeaveStateAndSinkUnchanged() {
+        JsonFileStateStore stateStore = new JsonFileStateStore(tempDir.resolve("data/state.json"), objectMapper);
+        RecordingSink sink = new RecordingSink("recording");
+        SeasonalCuratorService service = service(stateStore, sink, CLOCK, "asset-a");
+        service.run(false);
+        sink.addManualItem("manual-asset", "manual-item");
+        CuratorState before = stateStore.load();
+        List<String> storedBefore = List.copyOf(sink.stored);
+
+        FrameCleanupResult dryRun = service.cleanup(true);
+
+        assertTrue(dryRun.dryRun());
+        assertFalse(dryRun.applied());
+        assertEquals(List.of(before.uploadedAssets().get(0).sinkAssetId()), dryRun.removedAssetIds());
+        assertEquals(before, stateStore.load());
+        assertEquals(storedBefore, sink.stored);
+
+        sink.throwOnCleanup = true;
+        assertThrows(IllegalStateException.class, () -> service.cleanup(false));
+        assertEquals(before, stateStore.load());
+        assertEquals(storedBefore, sink.stored);
+    }
+
+    @Test
+    void appliedResultWithoutSinkIdIsNotRecorded() {
+        JsonFileStateStore stateStore = new JsonFileStateStore(tempDir.resolve("data/state.json"), objectMapper);
+        RecordingSink sink = new RecordingSink("recording");
+        sink.reportViaCallback = false;
+        sink.reportInResult = false;
+        SeasonalCuratorService service = service(stateStore, sink, CLOCK, "asset-a");
+
+        assertThrows(IllegalStateException.class, () -> service.run(false));
+
+        CuratorState state = stateStore.load();
+        assertTrue(state.uploadedAssets().isEmpty());
+        assertTrue(state.lastShownAt().isEmpty());
+        assertEquals(1, state.pendingUploads().size());
+    }
+
+    @Test
+    void reuploadKeepsPreviousSinkAssetId() {
+        JsonFileStateStore stateStore = new JsonFileStateStore(tempDir.resolve("data/state.json"), objectMapper);
+        RecordingSink sink = new RecordingSink("recording");
+        service(stateStore, sink, CLOCK, "asset-a").run(false);
+        String firstSinkAssetId = stateStore.load().uploadedAssets().get(0).sinkAssetId();
+
+        Clock later = Clock.fixed(NOW.plus(Duration.ofDays(31)), ZoneOffset.UTC);
+        service(stateStore, sink, later, "asset-a").run(false);
+
+        List<UploadedAsset> uploaded = stateStore.load().uploadedAssets();
+        assertEquals(2, uploaded.size());
+        assertEquals(Set.of(firstSinkAssetId, sink.allUploads.get(1).sinkAssetId()),
+                uploaded.stream().map(UploadedAsset::sinkAssetId).collect(java.util.stream.Collectors.toSet()));
+        assertTrue(uploaded.stream().allMatch(asset -> asset.sinkId().equals("recording")));
+    }
+
+    @Test
+    void failureAfterPartialUploadKeepsUploadedIdsAndReconcilesRemainingPending() {
+        JsonFileStateStore stateStore = new JsonFileStateStore(tempDir.resolve("data/state.json"), objectMapper);
+        RecordingSink sink = new RecordingSink("recording");
+        sink.failAfterUploadingAssetId = "asset-a";
+        SeasonalCuratorService service = service(stateStore, sink, CLOCK, "asset-a", "asset-b");
+
+        assertThrows(IllegalStateException.class, () -> service.run(false));
+
+        CuratorState afterFailure = stateStore.load();
+        assertEquals(1, afterFailure.uploadedAssets().size());
+        UploadedAsset uploadedA = afterFailure.uploadedAssets().get(0);
+        assertEquals("asset-a", uploadedA.immichAssetId());
+        assertEquals(NOW, afterFailure.lastShownAt().get("asset-a"));
+        assertEquals(1, afterFailure.pendingUploads().size());
+        assertEquals("asset-b", afterFailure.pendingUploads().get(0).immichAssetId());
+
+        sink.failAfterUploadingAssetId = null;
+        service.run(false);
+
+        CuratorState afterRecovery = stateStore.load();
+        assertEquals(Set.of("asset-a", "asset-b"),
+                afterRecovery.uploadedAssets().stream().map(UploadedAsset::immichAssetId)
+                        .collect(java.util.stream.Collectors.toSet()));
+        assertTrue(afterRecovery.pendingUploads().isEmpty());
+        assertEquals(2, sink.allUploads.size());
+    }
+
+    @Test
+    void rerunAfterStateSaveFailureDoesNotDuplicateUpload() {
+        JsonFileStateStore delegate = new JsonFileStateStore(tempDir.resolve("data/state.json"), objectMapper);
+        FailingOnceStateStore stateStore = new FailingOnceStateStore(delegate, 2);
+        RecordingSink sink = new RecordingSink("recording");
+        SeasonalCuratorService service = service(stateStore, sink, CLOCK, "asset-a");
+
+        assertThrows(UncheckedIOException.class, () -> service.run(false));
+        assertEquals(1, sink.allUploads.size());
+        CuratorState afterFailure = delegate.load();
+        assertTrue(afterFailure.uploadedAssets().isEmpty());
+        assertEquals(1, afterFailure.pendingUploads().size());
+
+        service.run(false);
+
+        assertEquals(1, sink.allUploads.size());
+        CuratorState recovered = delegate.load();
+        assertEquals(1, recovered.uploadedAssets().size());
+        assertEquals(sink.allUploads.get(0).sinkAssetId(), recovered.uploadedAssets().get(0).sinkAssetId());
+        assertTrue(recovered.pendingUploads().isEmpty());
+        assertEquals(NOW, recovered.lastShownAt().get("asset-a"));
+    }
+
+    private SeasonalCuratorService service(
+            CuratorStateStore stateStore, FrameSink sink, Clock clock, String... assetIds) {
+        ImmichAssetSource source = () -> {
+            List<ImmichAsset> assets = new ArrayList<>();
+            for (int index = 0; index < assetIds.length; index++) {
+                String id = assetIds[index];
+                assets.add(new ImmichAsset(
+                        id,
+                        "IMAGE",
+                        id + ".jpg",
+                        Instant.parse("2025-12-22T10:00:00Z").plusSeconds(index * 3600L),
+                        false,
+                        false,
+                        false,
+                        4000,
+                        3000));
+            }
+            return List.copyOf(assets);
+        };
         return new SeasonalCuratorService(
                 source,
-                scorer,
+                SCORER,
                 new SeriesDeduplicator(10, 1),
                 new CooldownFilter(30),
                 stateStore,
                 sink,
                 10,
-                CLOCK);
+                clock);
     }
 
     private static final class BlockingSink implements FrameSink {
@@ -126,7 +313,7 @@ class SeasonalCuratorServiceTest {
         }
 
         @Override
-        public FrameSyncResult sync(FrameBatch batch, boolean dryRun) {
+        public FrameSyncResult sync(FrameBatch batch, boolean dryRun, Consumer<FrameUpload> onUploaded) {
             if (!dryRun) {
                 entered.countDown();
                 try {
@@ -138,12 +325,131 @@ class SeasonalCuratorServiceTest {
                     throw new IllegalStateException("Interrupted while waiting to release sink", interrupted);
                 }
             }
-            return delegate.sync(batch, dryRun);
+            return delegate.sync(batch, dryRun, onUploaded);
+        }
+
+        @Override
+        public Optional<String> findSinkAssetId(String immichAssetId) {
+            return delegate.findSinkAssetId(immichAssetId);
         }
 
         @Override
         public FrameCleanupResult cleanup(Set<String> trackedAssetIds, boolean dryRun) {
             return delegate.cleanup(trackedAssetIds, dryRun);
+        }
+    }
+
+    private static final class RecordingSink implements FrameSink {
+
+        private final String id;
+        private final AtomicInteger sequence = new AtomicInteger();
+        private final Map<String, String> storedBySinkAssetId = new LinkedHashMap<>();
+        private final List<String> stored = new ArrayList<>();
+        private final List<FrameUpload> allUploads = new ArrayList<>();
+        private boolean reportViaCallback = true;
+        private boolean reportInResult = true;
+        private boolean throwOnCleanup;
+        private String failAfterUploadingAssetId;
+
+        private RecordingSink(String id) {
+            this.id = id;
+        }
+
+        @Override
+        public String id() {
+            return id;
+        }
+
+        @Override
+        public FrameSyncResult sync(FrameBatch batch, boolean dryRun, Consumer<FrameUpload> onUploaded) {
+            Objects.requireNonNull(onUploaded, "onUploaded");
+            if (dryRun) {
+                return new FrameSyncResult(id, true, false, batch.assetIds());
+            }
+            Map<String, String> resultIds = new LinkedHashMap<>();
+            for (FrameAsset asset : batch.assets()) {
+                String sinkAssetId = id + "-item-" + sequence.incrementAndGet();
+                FrameUpload upload = new FrameUpload(asset.assetId(), sinkAssetId);
+                allUploads.add(upload);
+                stored.add(sinkAssetId);
+                storedBySinkAssetId.put(sinkAssetId, asset.assetId());
+                resultIds.put(asset.assetId(), sinkAssetId);
+                if (reportViaCallback) {
+                    onUploaded.accept(upload);
+                }
+                if (asset.assetId().equals(failAfterUploadingAssetId)) {
+                    throw new IllegalStateException("Simulated partial upload failure");
+                }
+            }
+            return new FrameSyncResult(
+                    id,
+                    false,
+                    true,
+                    batch.assetIds(),
+                    reportInResult ? Map.copyOf(resultIds) : Map.of());
+        }
+
+        @Override
+        public Optional<String> findSinkAssetId(String immichAssetId) {
+            return storedBySinkAssetId.entrySet().stream()
+                    .filter(entry -> entry.getValue().equals(immichAssetId))
+                    .map(Map.Entry::getKey)
+                    .findFirst();
+        }
+
+        @Override
+        public FrameCleanupResult cleanup(Set<String> trackedAssetIds, boolean dryRun) {
+            if (throwOnCleanup) {
+                throw new IllegalStateException("Simulated cleanup failure");
+            }
+            List<String> removed = stored.stream()
+                    .filter(trackedAssetIds::contains)
+                    .sorted()
+                    .toList();
+            if (dryRun) {
+                return new FrameCleanupResult(id, true, false, removed);
+            }
+            stored.removeAll(removed);
+            removed.forEach(storedBySinkAssetId::remove);
+            return new FrameCleanupResult(id, false, true, removed);
+        }
+
+        private void addManualItem(String immichAssetId, String sinkAssetId) {
+            stored.add(sinkAssetId);
+            storedBySinkAssetId.put(sinkAssetId, immichAssetId);
+        }
+    }
+
+    private static final class FailingOnceStateStore implements CuratorStateStore {
+
+        private final CuratorStateStore delegate;
+        private final int failOnSaveNumber;
+        private final AtomicInteger saveCalls = new AtomicInteger();
+        private boolean failed;
+
+        private FailingOnceStateStore(CuratorStateStore delegate, int failOnSaveNumber) {
+            this.delegate = delegate;
+            this.failOnSaveNumber = failOnSaveNumber;
+        }
+
+        @Override
+        public CuratorState load() {
+            return delegate.load();
+        }
+
+        @Override
+        public void save(CuratorState state, boolean dryRun) {
+            if (!dryRun && saveCalls.incrementAndGet() == failOnSaveNumber && !failed) {
+                failed = true;
+                throw new UncheckedIOException(
+                        new IOException("Simulated state save failure"));
+            }
+            delegate.save(state, dryRun);
+        }
+
+        @Override
+        public RunLock acquireLock() {
+            return delegate.acquireLock();
         }
     }
 }

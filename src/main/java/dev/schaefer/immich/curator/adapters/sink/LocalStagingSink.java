@@ -1,13 +1,14 @@
 package dev.schaefer.immich.curator.adapters.sink;
 
-import dev.schaefer.immich.curator.adapters.fs.AtomicFiles;
 import tools.jackson.databind.ObjectMapper;
+import dev.schaefer.immich.curator.adapters.fs.AtomicFiles;
 import dev.schaefer.immich.curator.config.CuratorConfig;
 import dev.schaefer.immich.curator.domain.FrameAsset;
 import dev.schaefer.immich.curator.domain.FrameBatch;
 import dev.schaefer.immich.curator.ports.FrameCleanupResult;
 import dev.schaefer.immich.curator.ports.FrameSink;
 import dev.schaefer.immich.curator.ports.FrameSyncResult;
+import dev.schaefer.immich.curator.ports.FrameUpload;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import java.io.IOException;
@@ -19,7 +20,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 
 @ApplicationScoped
 public class LocalStagingSink implements FrameSink {
@@ -49,8 +52,9 @@ public class LocalStagingSink implements FrameSink {
     }
 
     @Override
-    public FrameSyncResult sync(FrameBatch batch, boolean dryRun) {
+    public FrameSyncResult sync(FrameBatch batch, boolean dryRun, Consumer<FrameUpload> onUploaded) {
         Objects.requireNonNull(batch, "batch");
+        Objects.requireNonNull(onUploaded, "onUploaded");
         List<String> assetIds = batch.assetIds();
         if (dryRun) {
             return new FrameSyncResult(ID, true, false, assetIds);
@@ -69,10 +73,33 @@ public class LocalStagingSink implements FrameSink {
                     StagingManifest.CURRENT_SCHEMA_VERSION, ID, batch.createdAt(), List.copyOf(assetsById.values()));
             writeManifest(manifest);
             Map<String, String> sinkAssetIds = new LinkedHashMap<>();
-            batch.assets().forEach(asset -> sinkAssetIds.put(asset.assetId(), asset.assetId()));
-            return new FrameSyncResult(ID, false, true, assetIds, sinkAssetIds);
+            for (FrameAsset asset : batch.assets()) {
+                String sinkAssetId = asset.assetId();
+                sinkAssetIds.put(asset.assetId(), sinkAssetId);
+                onUploaded.accept(new FrameUpload(asset.assetId(), sinkAssetId));
+            }
+            return new FrameSyncResult(ID, false, true, assetIds, Map.copyOf(sinkAssetIds));
         } catch (IOException failure) {
             throw new UncheckedIOException("Failed to write staging manifest in " + stagingDirectory, failure);
+        }
+    }
+
+    @Override
+    public Optional<String> findSinkAssetId(String immichAssetId) {
+        if (immichAssetId == null || immichAssetId.isBlank()) {
+            return Optional.empty();
+        }
+        try {
+            StagingManifest manifest = readManifestIfPresent();
+            if (manifest == null) {
+                return Optional.empty();
+            }
+            return manifest.assets().stream()
+                    .map(FrameAsset::assetId)
+                    .filter(immichAssetId::equals)
+                    .findFirst();
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Failed to read staging manifest in " + stagingDirectory, failure);
         }
     }
 

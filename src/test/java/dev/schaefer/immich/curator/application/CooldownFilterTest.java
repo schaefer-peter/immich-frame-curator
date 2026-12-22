@@ -27,7 +27,8 @@ class CooldownFilterTest {
                 Map.of(
                         "recent", now.minus(Duration.ofDays(10)),
                         "expired", now.minus(Duration.ofDays(30))),
-                Map.of());
+                List.of(),
+                List.of());
 
         List<ScoredAsset> result = filter.filterAvailable(
                 state,

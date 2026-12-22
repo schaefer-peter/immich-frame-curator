@@ -7,12 +7,14 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.schaefer.immich.curator.domain.CuratorState;
+import dev.schaefer.immich.curator.domain.PendingUpload;
 import dev.schaefer.immich.curator.domain.UploadedAsset;
 import dev.schaefer.immich.curator.ports.CuratorStateStore;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -36,7 +38,8 @@ class JsonFileStateStoreTest {
         Instant uploadedAt = Instant.parse("2026-12-01T10:05:00Z");
         CuratorState state = new CuratorState(
                 Map.of("asset-a", shownAt),
-                Map.of("asset-a", new UploadedAsset("sink-asset-1", "batch-1", uploadedAt)));
+                List.of(new UploadedAsset("asset-a", "local-staging", "sink-asset-1", "batch-1", uploadedAt)),
+                List.of(new PendingUpload("asset-b", "local-staging", "batch-2", uploadedAt)));
 
         store.save(state, true);
         assertFalse(Files.exists(stateFile));
@@ -62,14 +65,21 @@ class JsonFileStateStoreTest {
             "[]",
             "{}",
             "{\"foo\":1}",
-            "{\"schemaVersion\":1,\"sinkId\":\"local-staging\",\"updatedAt\":\"2026-12-01T00:00:00Z\",\"assets\":[]}",
-            "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":{}}",
+            "{\"schemaVersion\":2,\"sinkId\":\"local-staging\",\"updatedAt\":\"2026-12-01T00:00:00Z\",\"assets\":[]}",
+            "{\"schemaVersion\":3,\"lastShownAt\":{},\"uploadedAssets\":[],\"pendingUploads\":[]}",
+            "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":[]}",
             "{\"schemaVersion\":1,\"lastShownAt\":{},\"uploadedAssets\":{},\"extra\":true}",
-            "{\"schemaVersion\":1,\"lastShownAt\":[],\"uploadedAssets\":{}}",
+            "{\"schemaVersion\":2,\"lastShownAt\":[],\"uploadedAssets\":[],\"pendingUploads\":[]}",
             "{\"lastShownAt\":{}}",
-            "{\"schemaVersion\":1,\"lastShownAt\":{\"a\":null},\"uploadedAssets\":{}}",
-            "{\"schemaVersion\":1,\"lastShownAt\":{},\"uploadedAssets\":{\"a\":{}}}",
-            "{\"schemaVersion\":1,\"lastShownAt\":{},\"uploadedAssets\":{\"a\":{\"sinkAssetId\":\"s\",\"uploadedAt\":\"2026-12-01T10:05:00Z\"}}}",
+            "{\"schemaVersion\":2,\"lastShownAt\":{\"a\":null},\"uploadedAssets\":[],\"pendingUploads\":[]}",
+            "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":{},\"pendingUploads\":[]}",
+            "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":[{}],\"pendingUploads\":[]}",
+            "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":[],\"pendingUploads\":[{}]}",
+            "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":["
+                    + "{\"immichAssetId\":\"a\",\"sinkId\":\"s\",\"sinkAssetId\":\"x\",\"batchId\":\"b\","
+                    + "\"uploadedAt\":\"2026-12-01T10:05:00Z\"},"
+                    + "{\"immichAssetId\":\"b\",\"sinkId\":\"s\",\"sinkAssetId\":\"x\",\"batchId\":\"b\","
+                    + "\"uploadedAt\":\"2026-12-01T10:05:00Z\"}],\"pendingUploads\":[]}",
             "{\"lastShownAt\":"
         };
 
@@ -81,24 +91,33 @@ class JsonFileStateStoreTest {
     }
 
     @Test
-    void loadsLegacyUnversionedStateAndWritesSchemaVersionOnSave() throws IOException {
+    void migratesLegacyAndV1StateKeepingCooldownAndDroppingUnsafeUploads() throws IOException {
         Path stateFile = tempDir.resolve("state.json");
-        Files.writeString(
-                stateFile,
-                "{\"lastShownAt\":{\"asset-a\":\"2026-12-01T10:00:00Z\"},"
-                        + "\"uploadedAssets\":{\"asset-a\":{\"sinkAssetId\":\"sink-asset-1\","
-                        + "\"batchId\":\"batch-1\",\"uploadedAt\":\"2026-12-01T10:05:00Z\"}}}");
+        String[] oldDocuments = {
+            "{\"lastShownAt\":{\"asset-a\":\"2026-12-01T10:00:00Z\"},"
+                    + "\"uploadedAssets\":{\"asset-a\":{\"sinkAssetId\":\"sink-asset-1\","
+                    + "\"batchId\":\"batch-1\",\"uploadedAt\":\"2026-12-01T10:05:00Z\"}}}",
+            "{\"schemaVersion\":1,\"lastShownAt\":{\"asset-a\":\"2026-12-01T10:00:00Z\"},"
+                    + "\"uploadedAssets\":{\"asset-a\":{\"sinkAssetId\":\"sink-asset-1\","
+                    + "\"batchId\":\"batch-1\",\"uploadedAt\":\"2026-12-01T10:05:00Z\"}}}"
+        };
         JsonFileStateStore store = new JsonFileStateStore(stateFile, objectMapper);
 
-        CuratorState state = store.load();
+        for (String oldDocument : oldDocuments) {
+            Files.writeString(stateFile, oldDocument);
 
-        assertEquals(Instant.parse("2026-12-01T10:00:00Z"), state.lastShownAt().get("asset-a"));
-        assertEquals("sink-asset-1", state.uploadedAssets().get("asset-a").sinkAssetId());
+            CuratorState state = store.load();
 
-        store.save(state, false);
-        String saved = Files.readString(stateFile);
-        assertTrue(saved.contains("\"schemaVersion\""));
-        assertEquals(state, store.load());
+            assertEquals(Instant.parse("2026-12-01T10:00:00Z"), state.lastShownAt().get("asset-a"));
+            assertTrue(state.uploadedAssets().isEmpty());
+            assertTrue(state.pendingUploads().isEmpty());
+
+            store.save(state, false);
+            String saved = Files.readString(stateFile);
+            assertTrue(saved.contains("\"schemaVersion\""));
+            assertTrue(saved.contains("\"pendingUploads\""));
+            assertEquals(state, store.load());
+        }
     }
 
     @Test
