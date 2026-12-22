@@ -81,6 +81,15 @@ public class SeasonalCuratorService {
     }
 
     public CuratorRunResult run(boolean dryRun) {
+        if (dryRun) {
+            return runUnlocked(true);
+        }
+        try (CuratorStateStore.RunLock ignored = stateStore.acquireLock()) {
+            return runUnlocked(false);
+        }
+    }
+
+    private CuratorRunResult runUnlocked(boolean dryRun) {
         Instant now = clock.instant();
         CuratorState state = stateStore.load();
         List<ScoredAsset> selected = select(assetSource.fetchAssets(), state, now).stream()
