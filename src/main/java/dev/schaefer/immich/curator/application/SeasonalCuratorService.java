@@ -5,9 +5,11 @@ import dev.schaefer.immich.curator.domain.CuratorState;
 import dev.schaefer.immich.curator.domain.FrameAsset;
 import dev.schaefer.immich.curator.domain.FrameBatch;
 import dev.schaefer.immich.curator.domain.ImmichAsset;
+import dev.schaefer.immich.curator.domain.PendingUpload;
 import dev.schaefer.immich.curator.domain.ScoredAsset;
 import dev.schaefer.immich.curator.domain.UploadedAsset;
 import dev.schaefer.immich.curator.ports.CuratorStateStore;
+import dev.schaefer.immich.curator.ports.FrameCleanupResult;
 import dev.schaefer.immich.curator.ports.FrameSink;
 import dev.schaefer.immich.curator.ports.FrameSyncResult;
 import dev.schaefer.immich.curator.ports.ImmichAssetSource;
@@ -15,11 +17,16 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 @ApplicationScoped
 public class SeasonalCuratorService {
@@ -89,23 +96,99 @@ public class SeasonalCuratorService {
         }
     }
 
+    public FrameCleanupResult cleanup(boolean dryRun) {
+        if (dryRun) {
+            return cleanupUnlocked(true);
+        }
+        try (CuratorStateStore.RunLock ignored = stateStore.acquireLock()) {
+            return cleanupUnlocked(false);
+        }
+    }
+
     private CuratorRunResult runUnlocked(boolean dryRun) {
         Instant now = clock.instant();
+        String sinkId = frameSink.id();
         CuratorState state = stateStore.load();
+        if (!dryRun) {
+            state = reconcilePendingUploads(state);
+        }
         List<ScoredAsset> selected = select(assetSource.fetchAssets(), state, now).stream()
                 .limit(batchSize)
                 .toList();
+        String batchId = sinkId + "-" + now.toEpochMilli();
+        if (selected.isEmpty()) {
+            return new CuratorRunResult(
+                    List.of(), new FrameSyncResult(sinkId, dryRun, false, List.of()), dryRun);
+        }
         List<FrameAsset> assets = selected.stream()
                 .map(scored -> new FrameAsset(
                         scored.asset().id(),
                         scored.asset().fileName(),
                         scored.asset().takenAt()))
                 .toList();
-        FrameSyncResult syncResult = frameSink.sync(new FrameBatch(assets, now), dryRun);
-        if (syncResult.applied()) {
-            stateStore.save(nextState(state, selected, syncResult, now), dryRun);
+        if (dryRun) {
+            FrameSyncResult syncResult = frameSink.sync(
+                    new FrameBatch(assets, now),
+                    true,
+                    upload -> {
+                        throw new IllegalStateException(
+                                "Sink " + sinkId + " reported an upload during a dry run");
+                    });
+            return new CuratorRunResult(selected, syncResult, true);
         }
-        return new CuratorRunResult(selected, syncResult, dryRun);
+
+        state = addPendingUploads(state, selected, sinkId, batchId, now);
+        stateStore.save(state, false);
+
+        Set<String> selectedIds = selected.stream()
+                .map(scored -> scored.asset().id())
+                .collect(Collectors.toSet());
+        Map<String, String> confirmedSinkAssetIds = new HashMap<>();
+        CuratorState[] currentState = {state};
+        FrameSyncResult syncResult = frameSink.sync(
+                new FrameBatch(assets, now),
+                false,
+                upload -> {
+                    if (upload == null
+                            || upload.immichAssetId() == null
+                            || !selectedIds.contains(upload.immichAssetId())
+                            || upload.sinkAssetId() == null
+                            || upload.sinkAssetId().isBlank()) {
+                        throw new IllegalStateException(
+                                "Sink " + sinkId + " reported an invalid upload " + upload);
+                    }
+                    CuratorState updated = recordUpload(
+                            currentState[0],
+                            new UploadedAsset(
+                                    upload.immichAssetId(),
+                                    sinkId,
+                                    upload.sinkAssetId(),
+                                    batchId,
+                                    now));
+                    stateStore.save(updated, false);
+                    currentState[0] = updated;
+                    confirmedSinkAssetIds.put(upload.immichAssetId(), upload.sinkAssetId());
+                });
+        Objects.requireNonNull(syncResult, "syncResult");
+        if (syncResult.applied()) {
+            for (ScoredAsset scored : selected) {
+                String immichAssetId = scored.asset().id();
+                if (confirmedSinkAssetIds.containsKey(immichAssetId)) {
+                    continue;
+                }
+                String sinkAssetId = syncResult.sinkAssetIds().get(immichAssetId);
+                if (sinkAssetId == null || sinkAssetId.isBlank()) {
+                    throw new IllegalStateException("Sink " + sinkId
+                            + " reported an applied sync without a sink asset id for " + immichAssetId);
+                }
+                confirmedSinkAssetIds.put(immichAssetId, sinkAssetId);
+                currentState[0] = recordUpload(
+                        currentState[0],
+                        new UploadedAsset(immichAssetId, sinkId, sinkAssetId, batchId, now));
+                stateStore.save(currentState[0], false);
+            }
+        }
+        return new CuratorRunResult(selected, syncResult, false);
     }
 
     public List<ScoredAsset> select(List<ImmichAsset> candidates, Instant now) {
@@ -122,20 +205,97 @@ public class SeasonalCuratorService {
                 .toList();
     }
 
-    private static CuratorState nextState(
+    private CuratorState reconcilePendingUploads(CuratorState state) {
+        if (state.pendingUploads().isEmpty()) {
+            return state;
+        }
+        String sinkId = frameSink.id();
+        List<PendingUpload> remaining = new ArrayList<>();
+        List<UploadedAsset> recovered = new ArrayList<>();
+        boolean changed = false;
+        for (PendingUpload pending : state.pendingUploads()) {
+            if (!sinkId.equals(pending.sinkId())) {
+                remaining.add(pending);
+                continue;
+            }
+            changed = true;
+            Optional<String> sinkAssetId = frameSink.findSinkAssetId(pending.immichAssetId());
+            if (sinkAssetId.isPresent() && !sinkAssetId.get().isBlank()) {
+                recovered.add(new UploadedAsset(
+                        pending.immichAssetId(),
+                        sinkId,
+                        sinkAssetId.get(),
+                        pending.batchId(),
+                        pending.startedAt()));
+            }
+        }
+        if (!changed) {
+            return state;
+        }
+        CuratorState current = new CuratorState(
+                state.lastShownAt(), state.uploadedAssets(), remaining);
+        for (UploadedAsset upload : recovered) {
+            current = recordUpload(current, upload);
+        }
+        stateStore.save(current, false);
+        return current;
+    }
+
+    private FrameCleanupResult cleanupUnlocked(boolean dryRun) {
+        CuratorState state = stateStore.load();
+        String sinkId = frameSink.id();
+        Set<String> trackedSinkAssetIds = state.uploadedAssets().stream()
+                .filter(asset -> sinkId.equals(asset.sinkId()))
+                .map(UploadedAsset::sinkAssetId)
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+        if (trackedSinkAssetIds.isEmpty()) {
+            return new FrameCleanupResult(sinkId, dryRun, !dryRun, List.of());
+        }
+        FrameCleanupResult result = frameSink.cleanup(Set.copyOf(trackedSinkAssetIds), dryRun);
+        if (!dryRun && result.applied() && !result.removedAssetIds().isEmpty()) {
+            Set<String> removed = Set.copyOf(result.removedAssetIds());
+            List<UploadedAsset> remaining = state.uploadedAssets().stream()
+                    .filter(asset -> !(sinkId.equals(asset.sinkId()) && removed.contains(asset.sinkAssetId())))
+                    .toList();
+            stateStore.save(
+                    new CuratorState(state.lastShownAt(), remaining, state.pendingUploads()), false);
+        }
+        return result;
+    }
+
+    private static CuratorState addPendingUploads(
             CuratorState state,
             List<ScoredAsset> selected,
-            FrameSyncResult syncResult,
+            String sinkId,
+            String batchId,
             Instant now) {
-        Map<String, Instant> lastShownAt = new HashMap<>(state.lastShownAt());
-        Map<String, UploadedAsset> uploadedAssets = new HashMap<>(state.uploadedAssets());
-        String batchId = syncResult.sinkId() + "-" + now.toEpochMilli();
+        List<PendingUpload> pendingUploads = new ArrayList<>(state.pendingUploads());
         for (ScoredAsset scored : selected) {
             String immichAssetId = scored.asset().id();
-            lastShownAt.put(immichAssetId, now);
-            uploadedAssets.put(immichAssetId, new UploadedAsset(
-                    syncResult.sinkAssetIdFor(immichAssetId), batchId, now));
+            boolean alreadyPending = pendingUploads.stream()
+                    .anyMatch(pending -> sinkId.equals(pending.sinkId())
+                            && immichAssetId.equals(pending.immichAssetId()));
+            if (!alreadyPending) {
+                pendingUploads.add(new PendingUpload(immichAssetId, sinkId, batchId, now));
+            }
         }
-        return new CuratorState(lastShownAt, uploadedAssets);
+        return new CuratorState(state.lastShownAt(), state.uploadedAssets(), pendingUploads);
+    }
+
+    private static CuratorState recordUpload(CuratorState state, UploadedAsset upload) {
+        Map<String, Instant> lastShownAt = new HashMap<>(state.lastShownAt());
+        lastShownAt.put(upload.immichAssetId(), upload.uploadedAt());
+        List<UploadedAsset> uploadedAssets = new ArrayList<>(state.uploadedAssets());
+        boolean alreadyRecorded = uploadedAssets.stream()
+                .anyMatch(existing -> upload.sinkId().equals(existing.sinkId())
+                        && upload.sinkAssetId().equals(existing.sinkAssetId()));
+        if (!alreadyRecorded) {
+            uploadedAssets.add(upload);
+        }
+        List<PendingUpload> pendingUploads = state.pendingUploads().stream()
+                .filter(pending -> !(upload.sinkId().equals(pending.sinkId())
+                        && upload.immichAssetId().equals(pending.immichAssetId())))
+                .toList();
+        return new CuratorState(lastShownAt, uploadedAssets, pendingUploads);
     }
 }

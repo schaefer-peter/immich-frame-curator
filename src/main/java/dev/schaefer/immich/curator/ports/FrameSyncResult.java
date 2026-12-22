@@ -18,8 +18,4 @@ public record FrameSyncResult(
     public FrameSyncResult(String sinkId, boolean dryRun, boolean applied, List<String> assetIds) {
         this(sinkId, dryRun, applied, assetIds, Map.of());
     }
-
-    public String sinkAssetIdFor(String immichAssetId) {
-        return sinkAssetIds.getOrDefault(immichAssetId, immichAssetId);
-    }
 }

@@ -3,6 +3,7 @@ package dev.schaefer.immich.curator.adapters.state;
 import dev.schaefer.immich.curator.adapters.fs.AtomicFiles;
 import dev.schaefer.immich.curator.config.CuratorConfig;
 import dev.schaefer.immich.curator.domain.CuratorState;
+import dev.schaefer.immich.curator.domain.PendingUpload;
 import dev.schaefer.immich.curator.domain.UploadedAsset;
 import dev.schaefer.immich.curator.ports.CuratorStateStore;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -17,6 +18,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -27,10 +29,11 @@ import tools.jackson.databind.node.ObjectNode;
 @ApplicationScoped
 public class JsonFileStateStore implements CuratorStateStore {
 
-    static final int CURRENT_SCHEMA_VERSION = 1;
+    static final int CURRENT_SCHEMA_VERSION = 2;
 
-    private static final Set<String> VERSIONED_FIELDS =
-            Set.of("schemaVersion", "lastShownAt", "uploadedAssets");
+    private static final Set<String> V2_FIELDS =
+            Set.of("schemaVersion", "lastShownAt", "uploadedAssets", "pendingUploads");
+    private static final Set<String> V1_FIELDS = Set.of("schemaVersion", "lastShownAt", "uploadedAssets");
     private static final Set<String> LEGACY_FIELDS = Set.of("lastShownAt", "uploadedAssets");
 
     private final Path stateFile;
@@ -68,7 +71,10 @@ public class JsonFileStateStore implements CuratorStateStore {
             return;
         }
         StateDocument document = new StateDocument(
-                CURRENT_SCHEMA_VERSION, state.lastShownAt(), state.uploadedAssets());
+                CURRENT_SCHEMA_VERSION,
+                state.lastShownAt(),
+                state.uploadedAssets(),
+                state.pendingUploads());
         try {
             AtomicFiles.writeJson(stateFile, document, objectMapper);
         } catch (IOException failure) {
@@ -108,38 +114,69 @@ public class JsonFileStateStore implements CuratorStateStore {
             throw invalid("expected a JSON object");
         }
         ObjectNode object = (ObjectNode) root;
-        boolean legacy = !object.has("schemaVersion");
-        Set<String> expectedFields = legacy ? LEGACY_FIELDS : VERSIONED_FIELDS;
+        JsonNode versionNode = object.get("schemaVersion");
+        int version;
+        Set<String> expectedFields;
+        if (versionNode == null) {
+            version = 0;
+            expectedFields = LEGACY_FIELDS;
+        } else {
+            if (!versionNode.isIntegralNumber()
+                    || (versionNode.asInt() != 1 && versionNode.asInt() != CURRENT_SCHEMA_VERSION)) {
+                throw invalid("unsupported schemaVersion; expected " + CURRENT_SCHEMA_VERSION);
+            }
+            version = versionNode.asInt();
+            expectedFields = version == 1 ? V1_FIELDS : V2_FIELDS;
+        }
         Set<String> actualFields = new HashSet<>(object.propertyNames());
         if (!actualFields.equals(expectedFields)) {
             throw invalid("unexpected fields " + actualFields);
         }
-        if (!legacy) {
-            requireVersion(object.get("schemaVersion"));
-        }
         JsonNode lastShownNode = object.get("lastShownAt");
-        JsonNode uploadedNode = object.get("uploadedAssets");
         if (lastShownNode == null || !lastShownNode.isObject()) {
             throw invalid("lastShownAt must be an object");
         }
-        if (uploadedNode == null || !uploadedNode.isObject()) {
+        JsonNode uploadedNode = object.get("uploadedAssets");
+        if (uploadedNode == null) {
+            throw invalid("uploadedAssets is required");
+        }
+        if (version == CURRENT_SCHEMA_VERSION) {
+            if (!uploadedNode.isArray()) {
+                throw invalid("uploadedAssets must be an array");
+            }
+            JsonNode pendingNode = object.get("pendingUploads");
+            if (pendingNode == null || !pendingNode.isArray()) {
+                throw invalid("pendingUploads must be an array");
+            }
+            StateDocument document;
+            try {
+                document = objectMapper.treeToValue(object, StateDocument.class);
+            } catch (RuntimeException failure) {
+                throw invalid("failed to parse state fields: " + failure.getMessage(), failure);
+            }
+            validateLastShownAt(document.lastShownAt());
+            validateUploadedAssets(document.uploadedAssets());
+            validatePendingUploads(document.pendingUploads());
+            return new CuratorState(
+                    document.lastShownAt(), document.uploadedAssets(), document.pendingUploads());
+        }
+        if (!uploadedNode.isObject()) {
             throw invalid("uploadedAssets must be an object");
         }
-        Map<String, Instant> lastShownAt;
-        Map<String, UploadedAsset> uploaded;
+        LegacyStateDocument document;
         try {
-            if (legacy) {
-                LegacyStateDocument document = objectMapper.treeToValue(object, LegacyStateDocument.class);
-                lastShownAt = document.lastShownAt();
-                uploaded = document.uploadedAssets();
-            } else {
-                StateDocument document = objectMapper.treeToValue(object, StateDocument.class);
-                lastShownAt = document.lastShownAt();
-                uploaded = document.uploadedAssets();
-            }
+            document = objectMapper.treeToValue(object, LegacyStateDocument.class);
         } catch (RuntimeException failure) {
             throw invalid("failed to parse state fields: " + failure.getMessage(), failure);
         }
+        validateLastShownAt(document.lastShownAt());
+        validateLegacyUploadedAssets(document.uploadedAssets());
+        // Older upload records have no sink attribution and may contain Immich ID fallbacks,
+        // so they are dropped during migration to avoid claiming or deleting unknown items.
+        return new CuratorState(document.lastShownAt(), List.of(), List.of());
+    }
+
+    private void validateLastShownAt(Map<String, Instant> lastShownAt) {
         if (lastShownAt == null) {
             throw invalid("lastShownAt must be an object");
         }
@@ -148,27 +185,60 @@ public class JsonFileStateStore implements CuratorStateStore {
                 throw invalid("lastShownAt entries must have non-blank ids and timestamps");
             }
         });
-        if (uploaded == null) {
+    }
+
+    private void validateUploadedAssets(List<UploadedAsset> uploadedAssets) {
+        if (uploadedAssets == null) {
+            throw invalid("uploadedAssets must be an array");
+        }
+        Set<String> seen = new HashSet<>();
+        for (UploadedAsset asset : uploadedAssets) {
+            if (asset == null
+                    || isBlank(asset.immichAssetId())
+                    || isBlank(asset.sinkId())
+                    || isBlank(asset.sinkAssetId())
+                    || isBlank(asset.batchId())
+                    || asset.uploadedAt() == null) {
+                throw invalid("uploadedAssets entries must have immichAssetId, sinkId, sinkAssetId, batchId, and uploadedAt");
+            }
+            if (!seen.add(asset.sinkId() + "\u0000" + asset.sinkAssetId())) {
+                throw invalid("duplicate uploadedAssets entry for sink " + asset.sinkId());
+            }
+        }
+    }
+
+    private void validatePendingUploads(List<PendingUpload> pendingUploads) {
+        if (pendingUploads == null) {
+            throw invalid("pendingUploads must be an array");
+        }
+        Set<String> seen = new HashSet<>();
+        for (PendingUpload pending : pendingUploads) {
+            if (pending == null
+                    || isBlank(pending.immichAssetId())
+                    || isBlank(pending.sinkId())
+                    || isBlank(pending.batchId())
+                    || pending.startedAt() == null) {
+                throw invalid("pendingUploads entries must have immichAssetId, sinkId, batchId, and startedAt");
+            }
+            if (!seen.add(pending.sinkId() + "\u0000" + pending.immichAssetId())) {
+                throw invalid("duplicate pendingUploads entry for sink " + pending.sinkId());
+            }
+        }
+    }
+
+    private void validateLegacyUploadedAssets(Map<String, LegacyUploadedAsset> uploadedAssets) {
+        if (uploadedAssets == null) {
             throw invalid("uploadedAssets must be an object");
         }
-        uploaded.forEach((assetId, entry) -> validateUploaded(assetId, entry));
-        return new CuratorState(lastShownAt, uploaded);
-    }
-
-    private void requireVersion(JsonNode node) {
-        if (node == null || !node.isIntegralNumber() || node.asInt() != CURRENT_SCHEMA_VERSION) {
-            throw invalid("unsupported schemaVersion; expected " + CURRENT_SCHEMA_VERSION);
-        }
-    }
-
-    private void validateUploaded(String assetId, UploadedAsset entry) {
-        if (isBlank(assetId)
-                || entry == null
-                || isBlank(entry.sinkAssetId())
-                || isBlank(entry.batchId())
-                || entry.uploadedAt() == null) {
-            throw invalid("uploadedAssets entries must have sinkAssetId, batchId, and uploadedAt");
-        }
+        uploadedAssets.forEach((assetId, entry) -> {
+            if (isBlank(assetId)
+                    || entry == null
+                    || isBlank(entry.sinkAssetId())
+                    || isBlank(entry.batchId())
+                    || entry.uploadedAt() == null) {
+                throw invalid("uploadedAssets entries must have sinkAssetId, batchId, and uploadedAt");
+            }
+        });
     }
 
     private IllegalStateException invalid(String reason) {
@@ -186,12 +256,16 @@ public class JsonFileStateStore implements CuratorStateStore {
     record StateDocument(
             int schemaVersion,
             Map<String, Instant> lastShownAt,
-            Map<String, UploadedAsset> uploadedAssets) {
+            List<UploadedAsset> uploadedAssets,
+            List<PendingUpload> pendingUploads) {
     }
 
     record LegacyStateDocument(
             Map<String, Instant> lastShownAt,
-            Map<String, UploadedAsset> uploadedAssets) {
+            Map<String, LegacyUploadedAsset> uploadedAssets) {
+    }
+
+    record LegacyUploadedAsset(String sinkAssetId, String batchId, Instant uploadedAt) {
     }
 
     private static final class FileRunLock implements RunLock {
