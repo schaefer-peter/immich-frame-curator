@@ -1,6 +1,6 @@
 plugins {
     java
-    id("io.quarkus") version "3.33.5"
+    id("io.quarkus") version "4.0.2.1"
 }
 
 group = "dev.schaefer.immich"
@@ -11,7 +11,7 @@ repositories {
 }
 
 dependencies {
-    implementation(enforcedPlatform("io.quarkus.platform:quarkus-bom:3.33.5"))
+    implementation(enforcedPlatform("io.quarkus.platform:quarkus-bom:4.0.2.1"))
 
     implementation("io.quarkus:quarkus-arc")
     implementation("io.quarkus:quarkus-rest-client-jackson")
