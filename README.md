@@ -20,6 +20,10 @@ Minimal Java 21 + Gradle + Quarkus scaffold for a seasonal photo curator that re
 ./gradlew build
 ```
 
+## Contributing
+
+Changes go through pull requests. CI runs the tests and build for every pull request.
+
 ## Configuration
 
 | Property | Environment | Default | Purpose |
