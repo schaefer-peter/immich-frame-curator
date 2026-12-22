@@ -1,6 +1,6 @@
 package dev.schaefer.immich.curator.adapters.sink;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import dev.schaefer.immich.curator.config.CuratorConfig;
 import dev.schaefer.immich.curator.domain.FrameAsset;
 import dev.schaefer.immich.curator.domain.FrameBatch;
