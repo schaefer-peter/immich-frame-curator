@@ -1,5 +1,6 @@
 package dev.schaefer.immich.curator.adapters.sink;
 
+import dev.schaefer.immich.curator.adapters.fs.AtomicFiles;
 import tools.jackson.databind.ObjectMapper;
 import dev.schaefer.immich.curator.config.CuratorConfig;
 import dev.schaefer.immich.curator.domain.FrameAsset;
@@ -114,7 +115,6 @@ public class LocalStagingSink implements FrameSink {
     }
 
     private void writeManifest(StagingManifest manifest) throws IOException {
-        objectMapper.writerWithDefaultPrettyPrinter()
-                .writeValue(stagingDirectory.resolve(MANIFEST_FILE).toFile(), manifest);
+        AtomicFiles.writeJson(stagingDirectory.resolve(MANIFEST_FILE), manifest, objectMapper);
     }
 }
