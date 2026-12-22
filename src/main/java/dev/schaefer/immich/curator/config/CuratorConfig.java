@@ -10,6 +10,18 @@ public interface CuratorConfig {
 
     Staging staging();
 
+    @WithDefault("./data/state.json")
+    Path stateFile();
+
+    @WithDefault("30")
+    int cooldownDays();
+
+    @WithDefault("10")
+    int dedupWindowMinutes();
+
+    @WithDefault("1")
+    int maxPerSeries();
+
     @WithDefault("14")
     int windowDays();
 
