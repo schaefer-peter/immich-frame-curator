@@ -33,6 +33,7 @@ Changes go through pull requests. CI runs the tests and build for every pull req
 | --- | --- | --- | --- |
 | `immich.base-url` | `IMMICH_BASE_URL` | `http://localhost:2283` | Immich server URL |
 | `immich.api-key` | `IMMICH_API_KEY` | unset | Read-only Immich API key (`x-api-key`) |
+| `immich.search.max-pages` | `IMMICH_SEARCH_MAX_PAGES` | `100` | Safety cap for Immich metadata search pages |
 | `curator.window-days` | `CURATOR_WINDOW_DAYS` | `14` | Seasonal day-of-year window around today |
 | `curator.state-file` | `CURATOR_STATE_FILE` | `./data/state.json` | Local JSON state file |
 | `curator.timezone` | `CURATOR_TIMEZONE` | `UTC` | Timezone for same-day runs and fallback capture dates |

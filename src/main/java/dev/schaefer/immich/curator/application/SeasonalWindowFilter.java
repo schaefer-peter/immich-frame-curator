@@ -1,6 +1,7 @@
 package dev.schaefer.immich.curator.application;
 
 import dev.schaefer.immich.curator.config.CuratorConfig;
+import dev.schaefer.immich.curator.domain.CaptureDates;
 import dev.schaefer.immich.curator.domain.ImmichAsset;
 import dev.schaefer.immich.curator.domain.ScoredAsset;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -86,7 +87,10 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
         if (minHeight != null && (asset.height() == null || asset.height() < minHeight)) {
             return false;
         }
-        LocalDate takenOn = captureDate(asset);
+        LocalDate takenOn = CaptureDates.resolve(asset, zone);
+        if (!CaptureDates.isPlausible(takenOn, targetDate.getYear())) {
+            return false;
+        }
         return seasonalDayDistance(takenOn, targetDate) <= windowDays;
     }
 
@@ -103,20 +107,16 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
     }
 
     public double score(ImmichAsset asset, LocalDate targetDate) {
-        LocalDate takenOn = captureDate(asset);
+        LocalDate takenOn = CaptureDates.resolve(asset, zone);
+        if (!CaptureDates.isPlausible(takenOn, targetDate.getYear())) {
+            return 0.0;
+        }
         int distance = seasonalDayDistance(takenOn, targetDate);
         double baseScore = 1.0 - (distance / (windowDays + 1.0));
         if (!includeFavoritesOnly && asset.favorite()) {
             return Math.min(1.0, baseScore + FAVORITE_BOOST);
         }
         return baseScore;
-    }
-
-    private LocalDate captureDate(ImmichAsset asset) {
-        if (asset.localDateTime() != null) {
-            return asset.localDateTime().toLocalDate();
-        }
-        return LocalDate.ofInstant(asset.takenAt(), zone);
     }
 
     public static int seasonalDayDistance(LocalDate first, LocalDate second) {
