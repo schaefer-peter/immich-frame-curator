@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.schaefer.immich.curator.adapters.sink.LocalStagingSink;
 import dev.schaefer.immich.curator.adapters.state.JsonFileStateStore;
+import dev.schaefer.immich.curator.domain.CaptureDates;
 import dev.schaefer.immich.curator.domain.CuratorState;
 import dev.schaefer.immich.curator.domain.FrameAsset;
 import dev.schaefer.immich.curator.domain.FrameBatch;
@@ -27,6 +28,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -324,6 +326,103 @@ class SeasonalCuratorServiceTest {
         assertFalse(nextLocalDay.alreadyRanToday());
         assertEquals(2, sink.allUploads.size());
         assertEquals(LocalDate.of(2026, 12, 23), stateStore.load().lastSuccessfulRunDate());
+    }
+
+    @Test
+    void balancesSameEveningAcrossYearsAndEnforcesSoftPerYearCap() {
+        JsonFileStateStore stateStore =
+                new JsonFileStateStore(tempDir.resolve("data/state.json"), objectMapper);
+        RecordingSink sink = new RecordingSink("recording");
+        List<ImmichAsset> assets = new ArrayList<>();
+        for (int index = 0; index < 6; index++) {
+            assets.add(datedAsset(
+                    "a-evening-" + (index + 1),
+                    LocalDateTime.of(2026, 12, 20, 18, 0).plusMinutes(index * 20L)));
+        }
+        assets.add(datedAsset("b-old-2025-1", LocalDateTime.of(2025, 12, 21, 10, 0)));
+        assets.add(datedAsset("b-old-2025-2", LocalDateTime.of(2025, 12, 22, 10, 0)));
+        assets.add(datedAsset("c-old-2024-1", LocalDateTime.of(2024, 12, 20, 10, 0)));
+        SeasonalCuratorService service = serviceWithAssets(
+                stateStore, sink, CLOCK, 4, 2, 1, assets);
+
+        CuratorRunResult result = service.run(true);
+
+        List<String> selectedIds = result.selectedAssets().stream()
+                .map(scored -> scored.asset().id())
+                .toList();
+        assertEquals(
+                List.of("a-evening-1", "a-evening-2", "b-old-2025-1", "c-old-2024-1"),
+                selectedIds);
+        assertFalse(selectedIds.contains("b-old-2025-2"));
+        assertEquals(
+                Set.of(2024, 2025, 2026),
+                result.selectedAssets().stream()
+                        .map(scored -> CaptureDates.resolve(scored.asset(), ZoneOffset.UTC).getYear())
+                        .collect(java.util.stream.Collectors.toSet()));
+    }
+
+    @Test
+    void backfillsBatchWhenOnlyOneDayHasMatches() {
+        JsonFileStateStore stateStore =
+                new JsonFileStateStore(tempDir.resolve("data/state.json"), objectMapper);
+        RecordingSink sink = new RecordingSink("recording");
+        List<ImmichAsset> assets = new ArrayList<>();
+        for (int index = 0; index < 6; index++) {
+            assets.add(datedAsset(
+                    "evening-" + (index + 1),
+                    LocalDateTime.of(2026, 12, 20, 18, 0).plusMinutes(index * 20L)));
+        }
+        SeasonalCuratorService service = serviceWithAssets(
+                stateStore, sink, CLOCK, 6, 2, 10, assets);
+
+        CuratorRunResult result = service.run(true);
+
+        assertEquals(
+                List.of(
+                        "evening-1",
+                        "evening-2",
+                        "evening-3",
+                        "evening-4",
+                        "evening-5",
+                        "evening-6"),
+                result.selectedAssets().stream().map(scored -> scored.asset().id()).toList());
+    }
+
+    private static ImmichAsset datedAsset(String id, LocalDateTime localDateTime) {
+        return new ImmichAsset(
+                id,
+                "IMAGE",
+                id + ".jpg",
+                localDateTime.atZone(ZoneOffset.UTC).toInstant(),
+                false,
+                false,
+                false,
+                4000,
+                3000,
+                localDateTime);
+    }
+
+    private SeasonalCuratorService serviceWithAssets(
+            CuratorStateStore stateStore,
+            FrameSink sink,
+            Clock clock,
+            int batchSize,
+            int maxPerDay,
+            int maxPerYear,
+            List<ImmichAsset> assets) {
+        ImmichAssetSource source = () -> assets;
+        return new SeasonalCuratorService(
+                source,
+                SCORER,
+                new SeriesDeduplicator(10, 1, ZoneOffset.UTC),
+                new CooldownFilter(30),
+                stateStore,
+                sink,
+                batchSize,
+                ZoneOffset.UTC,
+                maxPerDay,
+                maxPerYear,
+                clock);
     }
 
     private SeasonalCuratorService service(

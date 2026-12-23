@@ -196,6 +196,16 @@ class CuratorMainTest {
         }
 
         @Override
+        public int maxPerDay() {
+            return 3;
+        }
+
+        @Override
+        public int maxPerYear() {
+            return 10;
+        }
+
+        @Override
         public boolean includeFavoritesOnly() {
             return false;
         }
