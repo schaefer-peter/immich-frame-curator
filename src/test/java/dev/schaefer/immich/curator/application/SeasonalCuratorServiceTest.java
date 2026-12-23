@@ -26,6 +26,8 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -267,8 +269,75 @@ class SeasonalCuratorServiceTest {
         assertEquals(NOW, recovered.lastShownAt().get("asset-a"));
     }
 
+    @Test
+    void secondLiveRunOnSameDayIsSkipped() {
+        JsonFileStateStore stateStore =
+                new JsonFileStateStore(tempDir.resolve("data/state.json"), objectMapper);
+        RecordingSink sink = new RecordingSink("recording");
+        SeasonalCuratorService service = service(stateStore, sink, CLOCK, 0, ZoneOffset.UTC, "asset-a");
+
+        CuratorRunResult first = service.run(false);
+
+        assertFalse(first.alreadyRanToday());
+        assertTrue(first.syncResult().applied());
+        assertEquals(1, sink.allUploads.size());
+        assertEquals(LocalDate.of(2026, 12, 22), stateStore.load().lastSuccessfulRunDate());
+
+        CuratorRunResult second = service.run(false);
+
+        assertTrue(second.alreadyRanToday());
+        assertTrue(second.selectedAssets().isEmpty());
+        assertFalse(second.syncResult().applied());
+        assertEquals(1, sink.allUploads.size());
+        assertEquals(LocalDate.of(2026, 12, 22), stateStore.load().lastSuccessfulRunDate());
+
+        CuratorRunResult forced = service.run(false, true);
+
+        assertFalse(forced.alreadyRanToday());
+        assertTrue(forced.syncResult().applied());
+        assertEquals(2, sink.allUploads.size());
+    }
+
+    @Test
+    void sameDayCheckUsesConfiguredTimezone() {
+        ZoneId losAngeles = ZoneId.of("America/Los_Angeles");
+        JsonFileStateStore stateStore =
+                new JsonFileStateStore(tempDir.resolve("data/state.json"), objectMapper);
+        RecordingSink sink = new RecordingSink("recording");
+
+        // 2026-12-22 15:30 in Los Angeles, 2026-12-22 in UTC.
+        service(stateStore, sink, Clock.fixed(Instant.parse("2026-12-22T23:30:00Z"), ZoneOffset.UTC),
+                0, losAngeles, "asset-a").run(false);
+        // 2026-12-22 17:00 in Los Angeles, already 2026-12-23 in UTC.
+        CuratorRunResult sameLocalDay = service(
+                stateStore, sink, Clock.fixed(Instant.parse("2026-12-23T01:00:00Z"), ZoneOffset.UTC),
+                0, losAngeles, "asset-a").run(false);
+
+        assertTrue(sameLocalDay.alreadyRanToday());
+        assertEquals(1, sink.allUploads.size());
+
+        // 2026-12-23 01:00 in Los Angeles.
+        CuratorRunResult nextLocalDay = service(
+                stateStore, sink, Clock.fixed(Instant.parse("2026-12-23T09:00:00Z"), ZoneOffset.UTC),
+                0, losAngeles, "asset-a").run(false);
+
+        assertFalse(nextLocalDay.alreadyRanToday());
+        assertEquals(2, sink.allUploads.size());
+        assertEquals(LocalDate.of(2026, 12, 23), stateStore.load().lastSuccessfulRunDate());
+    }
+
     private SeasonalCuratorService service(
             CuratorStateStore stateStore, FrameSink sink, Clock clock, String... assetIds) {
+        return service(stateStore, sink, clock, 30, ZoneOffset.UTC, assetIds);
+    }
+
+    private SeasonalCuratorService service(
+            CuratorStateStore stateStore,
+            FrameSink sink,
+            Clock clock,
+            int cooldownDays,
+            ZoneId zone,
+            String... assetIds) {
         ImmichAssetSource source = () -> {
             List<ImmichAsset> assets = new ArrayList<>();
             for (int index = 0; index < assetIds.length; index++) {
@@ -289,11 +358,12 @@ class SeasonalCuratorServiceTest {
         return new SeasonalCuratorService(
                 source,
                 SCORER,
-                new SeriesDeduplicator(10, 1),
-                new CooldownFilter(30),
+                new SeriesDeduplicator(10, 1, zone),
+                new CooldownFilter(cooldownDays),
                 stateStore,
                 sink,
                 10,
+                zone,
                 clock);
     }
 

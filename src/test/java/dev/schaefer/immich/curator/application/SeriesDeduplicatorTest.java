@@ -6,6 +6,7 @@ import dev.schaefer.immich.curator.domain.ImmichAsset;
 import dev.schaefer.immich.curator.domain.ScoredAsset;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -41,6 +42,34 @@ class SeriesDeduplicatorTest {
         assertEquals(List.of("large"), ids(result));
     }
 
+    @Test
+    void equalTimestampsAreDeterministicRegardlessOfInputOrder() {
+        Instant timestamp = Instant.parse("2026-12-22T12:00:00Z");
+        ScoredAsset assetA = scored("asset-a", timestamp, false, 4000, 3000, 0.9);
+        ScoredAsset assetB = scored("asset-b", timestamp, false, 4000, 3000, 0.9);
+        SeriesDeduplicator deduplicator = new SeriesDeduplicator(10, 1);
+
+        assertEquals(
+                List.of("asset-a"),
+                ids(deduplicator.deduplicate(List.of(assetB, assetA))));
+        assertEquals(
+                ids(deduplicator.deduplicate(List.of(assetB, assetA))),
+                ids(deduplicator.deduplicate(List.of(assetA, assetB))));
+    }
+
+    @Test
+    void dateOnlyMidnightTimestampsAreNotCollapsed() {
+        Instant takenAt = Instant.parse("2025-01-01T07:00:00Z");
+        LocalDateTime midnight = LocalDateTime.of(2025, 1, 1, 0, 0);
+        ScoredAsset scanA = scored("scan-a", takenAt, false, 3000, 2000, 0.9, midnight);
+        ScoredAsset scanB = scored("scan-b", takenAt, false, 3000, 2000, 0.9, midnight);
+        SeriesDeduplicator deduplicator = new SeriesDeduplicator(10, 1);
+
+        List<ScoredAsset> result = deduplicator.deduplicate(List.of(scanB, scanA));
+
+        assertEquals(List.of("scan-a", "scan-b"), ids(result));
+    }
+
     private static List<String> ids(List<ScoredAsset> assets) {
         return assets.stream().map(scored -> scored.asset().id()).toList();
     }
@@ -52,8 +81,19 @@ class SeriesDeduplicatorTest {
             int width,
             int height,
             double score) {
+        return scored(id, takenAt, favorite, width, height, score, null);
+    }
+
+    private static ScoredAsset scored(
+            String id,
+            Instant takenAt,
+            boolean favorite,
+            int width,
+            int height,
+            double score,
+            LocalDateTime localDateTime) {
         ImmichAsset asset = new ImmichAsset(
-                id, "IMAGE", id + ".jpg", takenAt, favorite, false, false, width, height);
+                id, "IMAGE", id + ".jpg", takenAt, favorite, false, false, width, height, localDateTime);
         return new ScoredAsset(asset, score);
     }
 }

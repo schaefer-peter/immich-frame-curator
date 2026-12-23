@@ -8,9 +8,11 @@ import jakarta.inject.Inject;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.MonthDay;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 
 @ApplicationScoped
 public class SeasonalWindowFilter implements TimeWindowScorer {
@@ -24,6 +26,7 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
     private final boolean excludeVideos;
     private final Integer minWidth;
     private final Integer minHeight;
+    private final ZoneId zone;
 
     @Inject
     public SeasonalWindowFilter(CuratorConfig config) {
@@ -32,7 +35,8 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
                 config.includeFavoritesOnly(),
                 config.excludeVideos(),
                 config.minWidth().orElse(null),
-                config.minHeight().orElse(null));
+                config.minHeight().orElse(null),
+                ZoneId.of(config.timezone()));
     }
 
     public SeasonalWindowFilter(
@@ -41,6 +45,16 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
             boolean excludeVideos,
             Integer minWidth,
             Integer minHeight) {
+        this(windowDays, includeFavoritesOnly, excludeVideos, minWidth, minHeight, ZoneOffset.UTC);
+    }
+
+    public SeasonalWindowFilter(
+            int windowDays,
+            boolean includeFavoritesOnly,
+            boolean excludeVideos,
+            Integer minWidth,
+            Integer minHeight,
+            ZoneId zone) {
         if (windowDays < 0) {
             throw new IllegalArgumentException("windowDays must not be negative");
         }
@@ -49,6 +63,7 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
         this.excludeVideos = excludeVideos;
         this.minWidth = minWidth;
         this.minHeight = minHeight;
+        this.zone = Objects.requireNonNull(zone, "zone");
     }
 
     public List<ImmichAsset> filter(List<ImmichAsset> assets, LocalDate targetDate) {
@@ -71,13 +86,13 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
         if (minHeight != null && (asset.height() == null || asset.height() < minHeight)) {
             return false;
         }
-        LocalDate takenOn = LocalDate.ofInstant(asset.takenAt(), ZoneOffset.UTC);
+        LocalDate takenOn = captureDate(asset);
         return seasonalDayDistance(takenOn, targetDate) <= windowDays;
     }
 
     @Override
     public List<ScoredAsset> score(List<ImmichAsset> candidates, Instant now) {
-        LocalDate targetDate = LocalDate.ofInstant(now, ZoneOffset.UTC);
+        LocalDate targetDate = LocalDate.ofInstant(now, zone);
         return candidates.stream()
                 .filter(asset -> matches(asset, targetDate))
                 .map(asset -> new ScoredAsset(asset, score(asset, targetDate)))
@@ -88,13 +103,20 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
     }
 
     public double score(ImmichAsset asset, LocalDate targetDate) {
-        LocalDate takenOn = LocalDate.ofInstant(asset.takenAt(), ZoneOffset.UTC);
+        LocalDate takenOn = captureDate(asset);
         int distance = seasonalDayDistance(takenOn, targetDate);
         double baseScore = 1.0 - (distance / (windowDays + 1.0));
         if (!includeFavoritesOnly && asset.favorite()) {
             return Math.min(1.0, baseScore + FAVORITE_BOOST);
         }
         return baseScore;
+    }
+
+    private LocalDate captureDate(ImmichAsset asset) {
+        if (asset.localDateTime() != null) {
+            return asset.localDateTime().toLocalDate();
+        }
+        return LocalDate.ofInstant(asset.takenAt(), zone);
     }
 
     public static int seasonalDayDistance(LocalDate first, LocalDate second) {

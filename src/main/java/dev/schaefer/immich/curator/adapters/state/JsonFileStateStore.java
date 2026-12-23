@@ -17,6 +17,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -29,8 +30,10 @@ import tools.jackson.databind.node.ObjectNode;
 @ApplicationScoped
 public class JsonFileStateStore implements CuratorStateStore {
 
-    static final int CURRENT_SCHEMA_VERSION = 2;
+    static final int CURRENT_SCHEMA_VERSION = 3;
 
+    private static final Set<String> V3_FIELDS = Set.of(
+            "schemaVersion", "lastSuccessfulRunDate", "lastShownAt", "uploadedAssets", "pendingUploads");
     private static final Set<String> V2_FIELDS =
             Set.of("schemaVersion", "lastShownAt", "uploadedAssets", "pendingUploads");
     private static final Set<String> V1_FIELDS = Set.of("schemaVersion", "lastShownAt", "uploadedAssets");
@@ -72,6 +75,7 @@ public class JsonFileStateStore implements CuratorStateStore {
         }
         StateDocument document = new StateDocument(
                 CURRENT_SCHEMA_VERSION,
+                state.lastSuccessfulRunDate(),
                 state.lastShownAt(),
                 state.uploadedAssets(),
                 state.pendingUploads());
@@ -122,11 +126,16 @@ public class JsonFileStateStore implements CuratorStateStore {
             expectedFields = LEGACY_FIELDS;
         } else {
             if (!versionNode.isIntegralNumber()
-                    || (versionNode.asInt() != 1 && versionNode.asInt() != CURRENT_SCHEMA_VERSION)) {
+                    || versionNode.asInt() < 1
+                    || versionNode.asInt() > CURRENT_SCHEMA_VERSION) {
                 throw invalid("unsupported schemaVersion; expected " + CURRENT_SCHEMA_VERSION);
             }
             version = versionNode.asInt();
-            expectedFields = version == 1 ? V1_FIELDS : V2_FIELDS;
+            expectedFields = switch (version) {
+                case 1 -> V1_FIELDS;
+                case 2 -> V2_FIELDS;
+                default -> V3_FIELDS;
+            };
         }
         Set<String> actualFields = new HashSet<>(object.propertyNames());
         if (!actualFields.equals(expectedFields)) {
@@ -141,12 +150,10 @@ public class JsonFileStateStore implements CuratorStateStore {
             throw invalid("uploadedAssets is required");
         }
         if (version == CURRENT_SCHEMA_VERSION) {
-            if (!uploadedNode.isArray()) {
-                throw invalid("uploadedAssets must be an array");
-            }
-            JsonNode pendingNode = object.get("pendingUploads");
-            if (pendingNode == null || !pendingNode.isArray()) {
-                throw invalid("pendingUploads must be an array");
+            validateV2Collections(object, uploadedNode);
+            JsonNode runDateNode = object.get("lastSuccessfulRunDate");
+            if (runDateNode == null || (!runDateNode.isNull() && !runDateNode.isString())) {
+                throw invalid("lastSuccessfulRunDate must be a date string or null");
             }
             StateDocument document;
             try {
@@ -158,7 +165,27 @@ public class JsonFileStateStore implements CuratorStateStore {
             validateUploadedAssets(document.uploadedAssets());
             validatePendingUploads(document.pendingUploads());
             return new CuratorState(
-                    document.lastShownAt(), document.uploadedAssets(), document.pendingUploads());
+                    document.lastShownAt(),
+                    document.uploadedAssets(),
+                    document.pendingUploads(),
+                    document.lastSuccessfulRunDate());
+        }
+        if (version == 2) {
+            validateV2Collections(object, uploadedNode);
+            StateDocumentV2 document;
+            try {
+                document = objectMapper.treeToValue(object, StateDocumentV2.class);
+            } catch (RuntimeException failure) {
+                throw invalid("failed to parse state fields: " + failure.getMessage(), failure);
+            }
+            validateLastShownAt(document.lastShownAt());
+            validateUploadedAssets(document.uploadedAssets());
+            validatePendingUploads(document.pendingUploads());
+            return new CuratorState(
+                    document.lastShownAt(),
+                    document.uploadedAssets(),
+                    document.pendingUploads(),
+                    null);
         }
         if (!uploadedNode.isObject()) {
             throw invalid("uploadedAssets must be an object");
@@ -173,7 +200,17 @@ public class JsonFileStateStore implements CuratorStateStore {
         validateLegacyUploadedAssets(document.uploadedAssets());
         // Older upload records have no sink attribution and may contain Immich ID fallbacks,
         // so they are dropped during migration to avoid claiming or deleting unknown items.
-        return new CuratorState(document.lastShownAt(), List.of(), List.of());
+        return new CuratorState(document.lastShownAt(), List.of(), List.of(), null);
+    }
+
+    private void validateV2Collections(ObjectNode object, JsonNode uploadedNode) {
+        if (!uploadedNode.isArray()) {
+            throw invalid("uploadedAssets must be an array");
+        }
+        JsonNode pendingNode = object.get("pendingUploads");
+        if (pendingNode == null || !pendingNode.isArray()) {
+            throw invalid("pendingUploads must be an array");
+        }
     }
 
     private void validateLastShownAt(Map<String, Instant> lastShownAt) {
@@ -254,6 +291,14 @@ public class JsonFileStateStore implements CuratorStateStore {
     }
 
     record StateDocument(
+            int schemaVersion,
+            LocalDate lastSuccessfulRunDate,
+            Map<String, Instant> lastShownAt,
+            List<UploadedAsset> uploadedAssets,
+            List<PendingUpload> pendingUploads) {
+    }
+
+    record StateDocumentV2(
             int schemaVersion,
             Map<String, Instant> lastShownAt,
             List<UploadedAsset> uploadedAssets,

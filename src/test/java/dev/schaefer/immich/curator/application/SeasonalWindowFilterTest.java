@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import dev.schaefer.immich.curator.domain.ImmichAsset;
 import dev.schaefer.immich.curator.domain.ScoredAsset;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Set;
@@ -35,6 +37,40 @@ class SeasonalWindowFilterTest {
         List<ScoredAsset> scored = filter.score(List.of(jan3, dec10, june), REFERENCE);
         Set<String> scoredIds = scored.stream().map(scoredAsset -> scoredAsset.asset().id()).collect(Collectors.toSet());
         assertEquals(Set.of("jan-3", "dec-10"), scoredIds);
+    }
+
+    @Test
+    void seasonUsesLocalCaptureDateAtNewYear() {
+        LocalDateTime localCapture = LocalDateTime.of(2024, 12, 31, 23, 30);
+        ImmichAsset localNewYearEve = new ImmichAsset(
+                "local-nye",
+                "IMAGE",
+                "nye.jpg",
+                Instant.parse("2025-01-01T00:30:00Z"),
+                false,
+                false,
+                false,
+                4000,
+                3000,
+                localCapture);
+        SeasonalWindowFilter filter = new SeasonalWindowFilter(0, false, true, null, null);
+
+        assertTrue(filter.matches(localNewYearEve, LocalDate.of(2024, 12, 31)));
+        assertFalse(filter.matches(localNewYearEve, LocalDate.of(2025, 1, 1)));
+
+        ImmichAsset fallback = new ImmichAsset(
+                "fallback",
+                "IMAGE",
+                "fallback.jpg",
+                Instant.parse("2025-01-01T07:30:00Z"),
+                false,
+                false,
+                false,
+                4000,
+                3000);
+        SeasonalWindowFilter losAngelesFilter = new SeasonalWindowFilter(
+                0, false, true, null, null, ZoneId.of("America/Los_Angeles"));
+        assertTrue(losAngelesFilter.matches(fallback, LocalDate.of(2024, 12, 31)));
     }
 
     @Test

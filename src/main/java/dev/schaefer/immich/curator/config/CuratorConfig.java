@@ -13,6 +13,9 @@ public interface CuratorConfig {
     @WithDefault("./data/state.json")
     Path stateFile();
 
+    @WithDefault("UTC")
+    String timezone();
+
     @WithDefault("30")
     int cooldownDays();
 

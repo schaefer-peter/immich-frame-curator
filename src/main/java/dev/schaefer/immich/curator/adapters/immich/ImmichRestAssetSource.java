@@ -1,5 +1,6 @@
 package dev.schaefer.immich.curator.adapters.immich;
 
+import dev.schaefer.immich.curator.config.CuratorConfig;
 import dev.schaefer.immich.curator.config.ImmichConfig;
 import dev.schaefer.immich.curator.domain.ImmichAsset;
 import dev.schaefer.immich.curator.ports.ImmichAssetSource;
@@ -8,11 +9,13 @@ import jakarta.inject.Inject;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import org.eclipse.microprofile.rest.client.inject.RestClient;
 
@@ -23,11 +26,22 @@ public class ImmichRestAssetSource implements ImmichAssetSource {
 
     private final ImmichApiClient client;
     private final ImmichConfig config;
+    private final ZoneId zone;
 
     @Inject
-    public ImmichRestAssetSource(@RestClient ImmichApiClient client, ImmichConfig config) {
-        this.client = client;
-        this.config = config;
+    public ImmichRestAssetSource(
+            @RestClient ImmichApiClient client, ImmichConfig config, CuratorConfig curatorConfig) {
+        this(client, config, ZoneId.of(curatorConfig.timezone()));
+    }
+
+    public ImmichRestAssetSource(ImmichApiClient client, ImmichConfig config) {
+        this(client, config, ZoneOffset.UTC);
+    }
+
+    public ImmichRestAssetSource(ImmichApiClient client, ImmichConfig config, ZoneId zone) {
+        this.client = Objects.requireNonNull(client, "client");
+        this.config = Objects.requireNonNull(config, "config");
+        this.zone = Objects.requireNonNull(zone, "zone");
     }
 
     @Override
@@ -61,11 +75,15 @@ public class ImmichRestAssetSource implements ImmichAssetSource {
                         "immich.api-key is not configured; set IMMICH_API_KEY"));
     }
 
-    private static Optional<ImmichAsset> toDomain(ImmichDtos.Asset dto) {
+    private Optional<ImmichAsset> toDomain(ImmichDtos.Asset dto) {
         if (dto == null || isBlank(dto.id())) {
             return Optional.empty();
         }
-        Instant takenAt = parseInstant(isBlank(dto.fileCreatedAt()) ? dto.localDateTime() : dto.fileCreatedAt());
+        LocalDateTime localDateTime = parseLocalDateTime(dto.localDateTime());
+        Instant fileCreatedAt = parseInstant(dto.fileCreatedAt());
+        Instant takenAt = localDateTime != null
+                ? localDateTime.atZone(zone).toInstant()
+                : fileCreatedAt;
         if (takenAt == null) {
             return Optional.empty();
         }
@@ -79,7 +97,23 @@ public class ImmichRestAssetSource implements ImmichAssetSource {
                 Boolean.TRUE.equals(dto.isArchived()),
                 Boolean.TRUE.equals(dto.isTrashed()),
                 dto.width(),
-                dto.height()));
+                dto.height(),
+                localDateTime));
+    }
+
+    private static LocalDateTime parseLocalDateTime(String value) {
+        if (isBlank(value)) {
+            return null;
+        }
+        try {
+            return LocalDateTime.parse(value);
+        } catch (DateTimeParseException ignored) {
+            try {
+                return OffsetDateTime.parse(value).toLocalDateTime();
+            } catch (DateTimeParseException stillInvalid) {
+                return null;
+            }
+        }
     }
 
     private static Instant parseInstant(String value) {
