@@ -45,6 +45,8 @@ Changes go through pull requests. CI runs the tests and build for every pull req
 | `curator.max-per-year` | `CURATOR_MAX_PER_YEAR` | `10` | Soft cap per capture year before backfill (`0` disables) |
 | `curator.include-favorites-only` | `CURATOR_INCLUDE_FAVORITES_ONLY` | `false` | Restrict selection to favorites |
 | `curator.exclude-videos` | `CURATOR_EXCLUDE_VIDEOS` | `true` | Exclude video assets |
+| `curator.exclude-screenshots` | `CURATOR_EXCLUDE_SCREENSHOTS` | `true` | Exclude screenshot assets by filename |
+| `curator.excluded-extensions` | `CURATOR_EXCLUDED_EXTENSIONS` | `nef,cr2,cr3,arw,dng,rw2,orf,raf,pef,srw` | Comma-separated filename extensions to exclude |
 | `curator.min-width` | `CURATOR_MIN_WIDTH` | unset | Optional minimum width filter |
 | `curator.min-height` | `CURATOR_MIN_HEIGHT` | unset | Optional minimum height filter |
 | `curator.dry-run` | `CURATOR_DRY_RUN` | `true` | Default dry-run mode for CLI runs |

@@ -137,6 +137,62 @@ class SeasonalWindowFilterTest {
         assertTrue(favoritesOnly.matches(favorite, TARGET_DATE));
     }
 
+    @Test
+    void excludesScreenshotsWhenEnabledAndKeepsWhenDisabled() {
+        List<ImmichAsset> assets = List.of(
+                assetWithFileName("s1", "Screenshot_20241223_082825_Chrome.jpg"),
+                assetWithFileName("s2", "Screenshot_20231224_203725_Instagram.jpg"),
+                assetWithFileName("s3", "Bildschirmfoto 2024-12-24 um 10.00.png"),
+                assetWithFileName("normal", "IMG_20221224_170323.jpg"));
+        List<String> rawExtensions = List.of("nef", "cr2", "cr3", "arw", "dng", "rw2", "orf", "raf", "pef", "srw");
+        SeasonalWindowFilter excluding =
+                new SeasonalWindowFilter(14, false, true, null, null, true, rawExtensions);
+
+        List<ImmichAsset> filtered = excluding.filter(assets, TARGET_DATE);
+
+        assertEquals(List.of("normal"), filtered.stream().map(ImmichAsset::id).toList());
+        assertFalse(excluding.matches(assets.get(0), TARGET_DATE));
+
+        SeasonalWindowFilter keeping =
+                new SeasonalWindowFilter(14, false, true, null, null, false, rawExtensions);
+        List<ImmichAsset> kept = keeping.filter(assets, TARGET_DATE);
+
+        assertEquals(
+                List.of("s1", "s2", "s3", "normal"),
+                kept.stream().map(ImmichAsset::id).toList());
+    }
+
+    @Test
+    void excludesRawExtensionsCaseInsensitively() {
+        ImmichAsset raw = assetWithFileName("raw", "2008-12-24_20-17-21.NEF");
+        ImmichAsset screenshot = assetWithFileName("screenshot", "Screenshot_20241223_082825_Chrome.jpg");
+        ImmichAsset jpeg = assetWithFileName("normal", "IMG_20221224_170323.jpg");
+        SeasonalWindowFilter filter = new SeasonalWindowFilter(14, false, true, null, null);
+
+        assertFalse(filter.matches(raw, TARGET_DATE));
+        assertTrue(filter.matches(jpeg, TARGET_DATE));
+        assertEquals(
+                List.of("normal"),
+                filter.filter(List.of(raw, jpeg), TARGET_DATE).stream()
+                        .map(ImmichAsset::id)
+                        .toList());
+        assertEquals(
+                Set.of("normal"),
+                filter.score(List.of(raw, screenshot, jpeg), REFERENCE).stream()
+                        .map(scored -> scored.asset().id())
+                        .collect(Collectors.toSet()));
+
+        SeasonalWindowFilter custom = new SeasonalWindowFilter(
+                14, false, true, null, null, true, List.of(" .NEF ", "CR2"));
+        assertFalse(custom.matches(raw, TARGET_DATE));
+        assertTrue(custom.matches(jpeg, TARGET_DATE));
+    }
+
+    private static ImmichAsset assetWithFileName(String id, String fileName) {
+        return new ImmichAsset(
+                id, "IMAGE", fileName, SEASON_INSTANT, false, false, false, 4000, 3000);
+    }
+
     private static ImmichAsset asset(
             String id,
             String type,
