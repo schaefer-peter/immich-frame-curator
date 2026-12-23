@@ -8,7 +8,11 @@ public record CuratorRunResult(
         List<ScoredAsset> selectedAssets,
         FrameSyncResult syncResult,
         boolean dryRun,
-        boolean alreadyRanToday) {
+        boolean alreadyRanToday,
+        int fetchedCandidates,
+        int seasonalMatches,
+        int deduplicatedCandidates,
+        int availableAfterCooldownCandidates) {
 
     public CuratorRunResult {
         selectedAssets = selectedAssets == null ? List.of() : List.copyOf(selectedAssets);
@@ -18,6 +22,14 @@ public record CuratorRunResult(
             List<ScoredAsset> selectedAssets,
             FrameSyncResult syncResult,
             boolean dryRun) {
-        this(selectedAssets, syncResult, dryRun, false);
+        this(selectedAssets, syncResult, dryRun, false, 0, 0, 0, 0);
+    }
+
+    public CuratorRunResult(
+            List<ScoredAsset> selectedAssets,
+            FrameSyncResult syncResult,
+            boolean dryRun,
+            boolean alreadyRanToday) {
+        this(selectedAssets, syncResult, dryRun, alreadyRanToday, 0, 0, 0, 0);
     }
 }

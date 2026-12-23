@@ -36,7 +36,7 @@ public class LocalStagingSink implements FrameSink {
 
     @Inject
     public LocalStagingSink(CuratorConfig config, ObjectMapper objectMapper) {
-        this(config.staging().directory(), objectMapper);
+        this(config.stagingDir(), objectMapper);
     }
 
     public LocalStagingSink(Path stagingDirectory, ObjectMapper objectMapper) {

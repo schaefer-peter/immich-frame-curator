@@ -8,7 +8,11 @@ import java.util.Optional;
 @ConfigMapping(prefix = "curator")
 public interface CuratorConfig {
 
-    Staging staging();
+    @WithDefault("./staging")
+    Path stagingDir();
+
+    @WithDefault("true")
+    boolean dryRun();
 
     @WithDefault("./data/state.json")
     Path stateFile();
@@ -40,9 +44,4 @@ public interface CuratorConfig {
     Optional<Integer> minWidth();
 
     Optional<Integer> minHeight();
-
-    interface Staging {
-        @WithDefault("./staging")
-        Path directory();
-    }
 }

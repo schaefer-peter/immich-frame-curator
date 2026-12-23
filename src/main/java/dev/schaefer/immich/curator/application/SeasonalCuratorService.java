@@ -152,7 +152,9 @@ public class SeasonalCuratorService {
         if (!dryRun) {
             state = reconcilePendingUploads(state);
         }
-        List<ScoredAsset> selected = select(assetSource.fetchAssets(), state, now).stream()
+        List<ImmichAsset> fetched = assetSource.fetchAssets();
+        Selection selection = selectWithMetrics(fetched, state, now);
+        List<ScoredAsset> selected = selection.selected().stream()
                 .limit(batchSize)
                 .toList();
         String batchId = sinkId + "-" + now.toEpochMilli();
@@ -161,8 +163,12 @@ public class SeasonalCuratorService {
                 state = recordSuccessfulRun(state, today);
                 stateStore.save(state, false);
             }
-            return new CuratorRunResult(
-                    List.of(), new FrameSyncResult(sinkId, dryRun, false, List.of()), dryRun);
+            return result(
+                    List.of(),
+                    new FrameSyncResult(sinkId, dryRun, false, List.of()),
+                    dryRun,
+                    false,
+                    selection);
         }
         List<FrameAsset> assets = selected.stream()
                 .map(scored -> new FrameAsset(
@@ -178,7 +184,7 @@ public class SeasonalCuratorService {
                         throw new IllegalStateException(
                                 "Sink " + sinkId + " reported an upload during a dry run");
                     });
-            return new CuratorRunResult(selected, syncResult, true);
+            return result(selected, syncResult, true, false, selection);
         }
 
         state = addPendingUploads(state, selected, sinkId, batchId, now);
@@ -234,21 +240,53 @@ public class SeasonalCuratorService {
             currentState[0] = recordSuccessfulRun(currentState[0], today);
             stateStore.save(currentState[0], false);
         }
-        return new CuratorRunResult(selected, syncResult, false);
+        return result(selected, syncResult, false, false, selection);
     }
 
     public List<ScoredAsset> select(List<ImmichAsset> candidates, Instant now) {
-        return select(candidates, stateStore.load(), now);
+        return selectWithMetrics(candidates, stateStore.load(), now).selected();
     }
 
-    private List<ScoredAsset> select(List<ImmichAsset> candidates, CuratorState state, Instant now) {
+    private Selection selectWithMetrics(List<ImmichAsset> candidates, CuratorState state, Instant now) {
         List<ScoredAsset> scored = scorer.score(candidates, now);
         List<ScoredAsset> deduplicated = deduplicator.deduplicate(scored);
-        return cooldownPolicy.filterAvailable(state, deduplicated, now).stream()
+        List<ScoredAsset> available = cooldownPolicy.filterAvailable(state, deduplicated, now);
+        List<ScoredAsset> sorted = available.stream()
                 .sorted(Comparator.comparingDouble(ScoredAsset::score)
                         .reversed()
                         .thenComparing((ScoredAsset scoredAsset) -> scoredAsset.asset().id()))
                 .toList();
+        return new Selection(
+                sorted,
+                candidates == null ? 0 : candidates.size(),
+                scored.size(),
+                deduplicated.size(),
+                available.size());
+    }
+
+    private static CuratorRunResult result(
+            List<ScoredAsset> selected,
+            FrameSyncResult syncResult,
+            boolean dryRun,
+            boolean alreadyRanToday,
+            Selection selection) {
+        return new CuratorRunResult(
+                selected,
+                syncResult,
+                dryRun,
+                alreadyRanToday,
+                selection.fetchedCandidates(),
+                selection.seasonalMatches(),
+                selection.deduplicatedCandidates(),
+                selection.availableAfterCooldownCandidates());
+    }
+
+    private record Selection(
+            List<ScoredAsset> selected,
+            int fetchedCandidates,
+            int seasonalMatches,
+            int deduplicatedCandidates,
+            int availableAfterCooldownCandidates) {
     }
 
     private CuratorState reconcilePendingUploads(CuratorState state) {
