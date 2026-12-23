@@ -43,6 +43,8 @@ public class SeasonalCuratorService {
     private final Clock clock;
     private final ZoneId zone;
     private final int batchSize;
+    private final int maxPerDay;
+    private final int maxPerYear;
 
     @Inject
     public SeasonalCuratorService(
@@ -63,6 +65,8 @@ public class SeasonalCuratorService {
                 frameSink,
                 config.batchSize(),
                 ZoneId.of(config.timezone()),
+                config.maxPerDay(),
+                config.maxPerYear(),
                 clock);
     }
 
@@ -84,6 +88,8 @@ public class SeasonalCuratorService {
                 frameSink,
                 batchSize,
                 ZoneOffset.UTC,
+                BatchBalancer.DEFAULT_MAX_PER_DAY,
+                BatchBalancer.DEFAULT_MAX_PER_YEAR,
                 clock);
     }
 
@@ -97,6 +103,32 @@ public class SeasonalCuratorService {
             int batchSize,
             ZoneId zone,
             Clock clock) {
+        this(
+                assetSource,
+                scorer,
+                deduplicator,
+                cooldownPolicy,
+                stateStore,
+                frameSink,
+                batchSize,
+                zone,
+                BatchBalancer.DEFAULT_MAX_PER_DAY,
+                BatchBalancer.DEFAULT_MAX_PER_YEAR,
+                clock);
+    }
+
+    public SeasonalCuratorService(
+            ImmichAssetSource assetSource,
+            TimeWindowScorer scorer,
+            Deduplicator deduplicator,
+            CooldownPolicy cooldownPolicy,
+            CuratorStateStore stateStore,
+            FrameSink frameSink,
+            int batchSize,
+            ZoneId zone,
+            int maxPerDay,
+            int maxPerYear,
+            Clock clock) {
         this.assetSource = Objects.requireNonNull(assetSource, "assetSource");
         this.scorer = Objects.requireNonNull(scorer, "scorer");
         this.deduplicator = Objects.requireNonNull(deduplicator, "deduplicator");
@@ -109,6 +141,8 @@ public class SeasonalCuratorService {
             throw new IllegalArgumentException("batchSize must be at least 1");
         }
         this.batchSize = batchSize;
+        this.maxPerDay = maxPerDay;
+        this.maxPerYear = maxPerYear;
     }
 
     public CuratorRunResult run() {
@@ -154,9 +188,8 @@ public class SeasonalCuratorService {
         }
         List<ImmichAsset> fetched = assetSource.fetchAssets();
         Selection selection = selectWithMetrics(fetched, state, now);
-        List<ScoredAsset> selected = selection.selected().stream()
-                .limit(batchSize)
-                .toList();
+        List<ScoredAsset> selected = BatchBalancer.balance(
+                selection.selected(), batchSize, zone, maxPerDay, maxPerYear);
         String batchId = sinkId + "-" + now.toEpochMilli();
         if (selected.isEmpty()) {
             if (!dryRun) {

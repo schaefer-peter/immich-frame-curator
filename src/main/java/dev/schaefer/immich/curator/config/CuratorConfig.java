@@ -35,6 +35,12 @@ public interface CuratorConfig {
     @WithDefault("30")
     int batchSize();
 
+    @WithDefault("3")
+    int maxPerDay();
+
+    @WithDefault("10")
+    int maxPerYear();
+
     @WithDefault("false")
     boolean includeFavoritesOnly();
 
