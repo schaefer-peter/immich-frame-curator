@@ -216,6 +216,16 @@ class CuratorMainTest {
         }
 
         @Override
+        public boolean excludeScreenshots() {
+            return true;
+        }
+
+        @Override
+        public List<String> excludedExtensions() {
+            return List.of("nef", "cr2", "cr3", "arw", "dng", "rw2", "orf", "raf", "pef", "srw");
+        }
+
+        @Override
         public Optional<Integer> minWidth() {
             return Optional.empty();
         }

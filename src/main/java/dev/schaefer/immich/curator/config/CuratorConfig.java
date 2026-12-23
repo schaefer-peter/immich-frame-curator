@@ -3,6 +3,7 @@ package dev.schaefer.immich.curator.config;
 import io.smallrye.config.ConfigMapping;
 import io.smallrye.config.WithDefault;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Optional;
 
 @ConfigMapping(prefix = "curator")
@@ -46,6 +47,12 @@ public interface CuratorConfig {
 
     @WithDefault("true")
     boolean excludeVideos();
+
+    @WithDefault("true")
+    boolean excludeScreenshots();
+
+    @WithDefault("nef,cr2,cr3,arw,dng,rw2,orf,raf,pef,srw")
+    List<String> excludedExtensions();
 
     Optional<Integer> minWidth();
 

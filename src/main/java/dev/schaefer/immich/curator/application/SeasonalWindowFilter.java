@@ -11,16 +11,27 @@ import java.time.LocalDate;
 import java.time.MonthDay;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
+import org.jboss.logging.Logger;
 
 @ApplicationScoped
 public class SeasonalWindowFilter implements TimeWindowScorer {
 
+    private static final Logger LOG = Logger.getLogger(SeasonalWindowFilter.class);
+
     private static final int DAYS_IN_YEAR = 365;
     private static final MonthDay LEAP_DAY = MonthDay.of(2, 29);
     private static final double FAVORITE_BOOST = 0.05;
+    private static final List<String> SCREENSHOT_MARKERS =
+            List.of("screenshot", "screen_shot", "screen shot", "bildschirmfoto");
+    private static final List<String> DEFAULT_EXCLUDED_EXTENSIONS =
+            List.of("nef", "cr2", "cr3", "arw", "dng", "rw2", "orf", "raf", "pef", "srw");
 
     private final int windowDays;
     private final boolean includeFavoritesOnly;
@@ -28,6 +39,8 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
     private final Integer minWidth;
     private final Integer minHeight;
     private final ZoneId zone;
+    private final boolean excludeScreenshots;
+    private final Set<String> excludedExtensions;
 
     @Inject
     public SeasonalWindowFilter(CuratorConfig config) {
@@ -37,7 +50,9 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
                 config.excludeVideos(),
                 config.minWidth().orElse(null),
                 config.minHeight().orElse(null),
-                ZoneId.of(config.timezone()));
+                ZoneId.of(config.timezone()),
+                config.excludeScreenshots(),
+                config.excludedExtensions());
     }
 
     public SeasonalWindowFilter(
@@ -56,6 +71,45 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
             Integer minWidth,
             Integer minHeight,
             ZoneId zone) {
+        this(
+                windowDays,
+                includeFavoritesOnly,
+                excludeVideos,
+                minWidth,
+                minHeight,
+                zone,
+                true,
+                DEFAULT_EXCLUDED_EXTENSIONS);
+    }
+
+    public SeasonalWindowFilter(
+            int windowDays,
+            boolean includeFavoritesOnly,
+            boolean excludeVideos,
+            Integer minWidth,
+            Integer minHeight,
+            boolean excludeScreenshots,
+            List<String> excludedExtensions) {
+        this(
+                windowDays,
+                includeFavoritesOnly,
+                excludeVideos,
+                minWidth,
+                minHeight,
+                ZoneOffset.UTC,
+                excludeScreenshots,
+                excludedExtensions);
+    }
+
+    public SeasonalWindowFilter(
+            int windowDays,
+            boolean includeFavoritesOnly,
+            boolean excludeVideos,
+            Integer minWidth,
+            Integer minHeight,
+            ZoneId zone,
+            boolean excludeScreenshots,
+            List<String> excludedExtensions) {
         if (windowDays < 0) {
             throw new IllegalArgumentException("windowDays must not be negative");
         }
@@ -65,6 +119,8 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
         this.minWidth = minWidth;
         this.minHeight = minHeight;
         this.zone = Objects.requireNonNull(zone, "zone");
+        this.excludeScreenshots = excludeScreenshots;
+        this.excludedExtensions = normalizeExtensions(excludedExtensions);
     }
 
     public List<ImmichAsset> filter(List<ImmichAsset> assets, LocalDate targetDate) {
@@ -79,6 +135,12 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
             return false;
         }
         if (includeFavoritesOnly && !asset.favorite()) {
+            return false;
+        }
+        if (excludeScreenshots && isScreenshot(asset.fileName())) {
+            return false;
+        }
+        if (isExcludedExtension(asset.fileName())) {
             return false;
         }
         if (minWidth != null && (asset.width() == null || asset.width() < minWidth)) {
@@ -97,12 +159,32 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
     @Override
     public List<ScoredAsset> score(List<ImmichAsset> candidates, Instant now) {
         LocalDate targetDate = LocalDate.ofInstant(now, zone);
-        return candidates.stream()
-                .filter(asset -> matches(asset, targetDate))
-                .map(asset -> new ScoredAsset(asset, score(asset, targetDate)))
+        int screenshotsSkipped = 0;
+        int excludedExtensionsSkipped = 0;
+        List<ScoredAsset> scored = new ArrayList<>();
+        for (ImmichAsset asset : candidates) {
+            if (excludeScreenshots && isScreenshot(asset.fileName())) {
+                screenshotsSkipped++;
+                continue;
+            }
+            if (isExcludedExtension(asset.fileName())) {
+                excludedExtensionsSkipped++;
+                continue;
+            }
+            if (matches(asset, targetDate)) {
+                scored.add(new ScoredAsset(asset, score(asset, targetDate)));
+            }
+        }
+        if (screenshotsSkipped > 0 || excludedExtensionsSkipped > 0) {
+            LOG.infof(
+                    "Skipped %d screenshot asset(s) and %d excluded-extension asset(s)",
+                    screenshotsSkipped,
+                    excludedExtensionsSkipped);
+        }
+        return scored.stream()
                 .sorted(Comparator.comparingDouble(ScoredAsset::score)
                         .reversed()
-                        .thenComparing(scored -> scored.asset().id()))
+                        .thenComparing(scoredAsset -> scoredAsset.asset().id()))
                 .toList();
     }
 
@@ -124,6 +206,52 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
         int secondIndex = seasonDayIndex(second);
         int difference = Math.abs(firstIndex - secondIndex);
         return Math.min(difference, DAYS_IN_YEAR - difference);
+    }
+
+    private static boolean isScreenshot(String fileName) {
+        if (fileName == null) {
+            return false;
+        }
+        String lower = fileName.toLowerCase(Locale.ROOT);
+        for (String marker : SCREENSHOT_MARKERS) {
+            if (lower.contains(marker)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isExcludedExtension(String fileName) {
+        if (excludedExtensions.isEmpty() || fileName == null) {
+            return false;
+        }
+        String trimmed = fileName.trim();
+        int dot = trimmed.lastIndexOf('.');
+        if (dot < 0 || dot == trimmed.length() - 1) {
+            return false;
+        }
+        String extension = trimmed.substring(dot + 1).trim().toLowerCase(Locale.ROOT);
+        return excludedExtensions.contains(extension);
+    }
+
+    private static Set<String> normalizeExtensions(List<String> extensions) {
+        if (extensions == null || extensions.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> normalized = new HashSet<>();
+        for (String extension : extensions) {
+            if (extension == null) {
+                continue;
+            }
+            String value = extension.trim().toLowerCase(Locale.ROOT);
+            while (value.startsWith(".")) {
+                value = value.substring(1);
+            }
+            if (!value.isEmpty()) {
+                normalized.add(value);
+            }
+        }
+        return Set.copyOf(normalized);
     }
 
     private static int seasonDayIndex(LocalDate date) {
