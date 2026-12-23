@@ -17,6 +17,9 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -38,6 +41,7 @@ public class SeasonalCuratorService {
     private final CuratorStateStore stateStore;
     private final FrameSink frameSink;
     private final Clock clock;
+    private final ZoneId zone;
     private final int batchSize;
 
     @Inject
@@ -58,6 +62,7 @@ public class SeasonalCuratorService {
                 stateStore,
                 frameSink,
                 config.batchSize(),
+                ZoneId.of(config.timezone()),
                 clock);
     }
 
@@ -70,12 +75,35 @@ public class SeasonalCuratorService {
             FrameSink frameSink,
             int batchSize,
             Clock clock) {
+        this(
+                assetSource,
+                scorer,
+                deduplicator,
+                cooldownPolicy,
+                stateStore,
+                frameSink,
+                batchSize,
+                ZoneOffset.UTC,
+                clock);
+    }
+
+    public SeasonalCuratorService(
+            ImmichAssetSource assetSource,
+            TimeWindowScorer scorer,
+            Deduplicator deduplicator,
+            CooldownPolicy cooldownPolicy,
+            CuratorStateStore stateStore,
+            FrameSink frameSink,
+            int batchSize,
+            ZoneId zone,
+            Clock clock) {
         this.assetSource = Objects.requireNonNull(assetSource, "assetSource");
         this.scorer = Objects.requireNonNull(scorer, "scorer");
         this.deduplicator = Objects.requireNonNull(deduplicator, "deduplicator");
         this.cooldownPolicy = Objects.requireNonNull(cooldownPolicy, "cooldownPolicy");
         this.stateStore = Objects.requireNonNull(stateStore, "stateStore");
         this.frameSink = Objects.requireNonNull(frameSink, "frameSink");
+        this.zone = Objects.requireNonNull(zone, "zone");
         this.clock = Objects.requireNonNull(clock, "clock");
         if (batchSize < 1) {
             throw new IllegalArgumentException("batchSize must be at least 1");
@@ -84,15 +112,19 @@ public class SeasonalCuratorService {
     }
 
     public CuratorRunResult run() {
-        return run(true);
+        return run(true, false);
     }
 
     public CuratorRunResult run(boolean dryRun) {
+        return run(dryRun, false);
+    }
+
+    public CuratorRunResult run(boolean dryRun, boolean force) {
         if (dryRun) {
-            return runUnlocked(true);
+            return runUnlocked(true, force);
         }
         try (CuratorStateStore.RunLock ignored = stateStore.acquireLock()) {
-            return runUnlocked(false);
+            return runUnlocked(false, force);
         }
     }
 
@@ -105,10 +137,18 @@ public class SeasonalCuratorService {
         }
     }
 
-    private CuratorRunResult runUnlocked(boolean dryRun) {
+    private CuratorRunResult runUnlocked(boolean dryRun, boolean force) {
         Instant now = clock.instant();
+        LocalDate today = LocalDate.ofInstant(now, zone);
         String sinkId = frameSink.id();
         CuratorState state = stateStore.load();
+        if (!dryRun && !force && today.equals(state.lastSuccessfulRunDate())) {
+            return new CuratorRunResult(
+                    List.of(),
+                    new FrameSyncResult(sinkId, false, false, List.of()),
+                    false,
+                    true);
+        }
         if (!dryRun) {
             state = reconcilePendingUploads(state);
         }
@@ -117,6 +157,10 @@ public class SeasonalCuratorService {
                 .toList();
         String batchId = sinkId + "-" + now.toEpochMilli();
         if (selected.isEmpty()) {
+            if (!dryRun) {
+                state = recordSuccessfulRun(state, today);
+                stateStore.save(state, false);
+            }
             return new CuratorRunResult(
                     List.of(), new FrameSyncResult(sinkId, dryRun, false, List.of()), dryRun);
         }
@@ -187,6 +231,8 @@ public class SeasonalCuratorService {
                         new UploadedAsset(immichAssetId, sinkId, sinkAssetId, batchId, now));
                 stateStore.save(currentState[0], false);
             }
+            currentState[0] = recordSuccessfulRun(currentState[0], today);
+            stateStore.save(currentState[0], false);
         }
         return new CuratorRunResult(selected, syncResult, false);
     }
@@ -233,7 +279,10 @@ public class SeasonalCuratorService {
             return state;
         }
         CuratorState current = new CuratorState(
-                state.lastShownAt(), state.uploadedAssets(), remaining);
+                state.lastShownAt(),
+                state.uploadedAssets(),
+                remaining,
+                state.lastSuccessfulRunDate());
         for (UploadedAsset upload : recovered) {
             current = recordUpload(current, upload);
         }
@@ -258,7 +307,12 @@ public class SeasonalCuratorService {
                     .filter(asset -> !(sinkId.equals(asset.sinkId()) && removed.contains(asset.sinkAssetId())))
                     .toList();
             stateStore.save(
-                    new CuratorState(state.lastShownAt(), remaining, state.pendingUploads()), false);
+                    new CuratorState(
+                            state.lastShownAt(),
+                            remaining,
+                            state.pendingUploads(),
+                            state.lastSuccessfulRunDate()),
+                    false);
         }
         return result;
     }
@@ -279,7 +333,11 @@ public class SeasonalCuratorService {
                 pendingUploads.add(new PendingUpload(immichAssetId, sinkId, batchId, now));
             }
         }
-        return new CuratorState(state.lastShownAt(), state.uploadedAssets(), pendingUploads);
+        return new CuratorState(
+                state.lastShownAt(),
+                state.uploadedAssets(),
+                pendingUploads,
+                state.lastSuccessfulRunDate());
     }
 
     private static CuratorState recordUpload(CuratorState state, UploadedAsset upload) {
@@ -296,6 +354,18 @@ public class SeasonalCuratorService {
                 .filter(pending -> !(upload.sinkId().equals(pending.sinkId())
                         && upload.immichAssetId().equals(pending.immichAssetId())))
                 .toList();
-        return new CuratorState(lastShownAt, uploadedAssets, pendingUploads);
+        return new CuratorState(
+                lastShownAt,
+                uploadedAssets,
+                pendingUploads,
+                state.lastSuccessfulRunDate());
+    }
+
+    private static CuratorState recordSuccessfulRun(CuratorState state, LocalDate date) {
+        return new CuratorState(
+                state.lastShownAt(),
+                state.uploadedAssets(),
+                state.pendingUploads(),
+                date);
     }
 }

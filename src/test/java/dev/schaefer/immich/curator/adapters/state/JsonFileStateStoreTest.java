@@ -3,6 +3,7 @@ package dev.schaefer.immich.curator.adapters.state;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -14,6 +15,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -39,7 +41,8 @@ class JsonFileStateStoreTest {
         CuratorState state = new CuratorState(
                 Map.of("asset-a", shownAt),
                 List.of(new UploadedAsset("asset-a", "local-staging", "sink-asset-1", "batch-1", uploadedAt)),
-                List.of(new PendingUpload("asset-b", "local-staging", "batch-2", uploadedAt)));
+                List.of(new PendingUpload("asset-b", "local-staging", "batch-2", uploadedAt)),
+                LocalDate.of(2026, 12, 22));
 
         store.save(state, true);
         assertFalse(Files.exists(stateFile));
@@ -67,6 +70,7 @@ class JsonFileStateStoreTest {
             "{\"foo\":1}",
             "{\"schemaVersion\":2,\"sinkId\":\"local-staging\",\"updatedAt\":\"2026-12-01T00:00:00Z\",\"assets\":[]}",
             "{\"schemaVersion\":3,\"lastShownAt\":{},\"uploadedAssets\":[],\"pendingUploads\":[]}",
+            "{\"schemaVersion\":3,\"lastSuccessfulRunDate\":\"not-a-date\",\"lastShownAt\":{},\"uploadedAssets\":[],\"pendingUploads\":[]}",
             "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":[]}",
             "{\"schemaVersion\":1,\"lastShownAt\":{},\"uploadedAssets\":{},\"extra\":true}",
             "{\"schemaVersion\":2,\"lastShownAt\":[],\"uploadedAssets\":[],\"pendingUploads\":[]}",
@@ -118,6 +122,29 @@ class JsonFileStateStoreTest {
             assertTrue(saved.contains("\"pendingUploads\""));
             assertEquals(state, store.load());
         }
+    }
+
+    @Test
+    void migratesV2StateKeepingUploadsAndPendingWithoutRunDate() throws IOException {
+        Path stateFile = tempDir.resolve("state.json");
+        Files.writeString(
+                stateFile,
+                "{\"schemaVersion\":2,\"lastShownAt\":{\"asset-a\":\"2026-12-01T10:00:00Z\"},"
+                        + "\"uploadedAssets\":[{\"immichAssetId\":\"asset-a\",\"sinkId\":\"local-staging\","
+                        + "\"sinkAssetId\":\"sink-asset-1\",\"batchId\":\"batch-1\","
+                        + "\"uploadedAt\":\"2026-12-01T10:05:00Z\"}],"
+                        + "\"pendingUploads\":[{\"immichAssetId\":\"asset-b\",\"sinkId\":\"local-staging\","
+                        + "\"batchId\":\"batch-2\",\"startedAt\":\"2026-12-01T10:06:00Z\"}]}");
+        JsonFileStateStore store = new JsonFileStateStore(stateFile, objectMapper);
+
+        CuratorState state = store.load();
+
+        assertEquals(1, state.uploadedAssets().size());
+        assertEquals(1, state.pendingUploads().size());
+        assertNull(state.lastSuccessfulRunDate());
+        store.save(state, false);
+        assertTrue(Files.readString(stateFile).contains("\"lastSuccessfulRunDate\""));
+        assertEquals(state, store.load());
     }
 
     @Test

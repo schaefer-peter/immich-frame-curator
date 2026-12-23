@@ -7,9 +7,13 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 
 @ApplicationScoped
 public class SeriesDeduplicator implements Deduplicator {
@@ -24,13 +28,18 @@ public class SeriesDeduplicator implements Deduplicator {
 
     private final Duration dedupWindow;
     private final int maxPerSeries;
+    private final ZoneId zone;
 
     @Inject
     public SeriesDeduplicator(CuratorConfig config) {
-        this(config.dedupWindowMinutes(), config.maxPerSeries());
+        this(config.dedupWindowMinutes(), config.maxPerSeries(), ZoneId.of(config.timezone()));
     }
 
     public SeriesDeduplicator(int dedupWindowMinutes, int maxPerSeries) {
+        this(dedupWindowMinutes, maxPerSeries, ZoneOffset.UTC);
+    }
+
+    public SeriesDeduplicator(int dedupWindowMinutes, int maxPerSeries, ZoneId zone) {
         if (dedupWindowMinutes < 0) {
             throw new IllegalArgumentException("dedupWindowMinutes must not be negative");
         }
@@ -39,6 +48,7 @@ public class SeriesDeduplicator implements Deduplicator {
         }
         this.dedupWindow = Duration.ofMinutes(dedupWindowMinutes);
         this.maxPerSeries = maxPerSeries;
+        this.zone = Objects.requireNonNull(zone, "zone");
     }
 
     @Override
@@ -56,6 +66,15 @@ public class SeriesDeduplicator implements Deduplicator {
         Instant seriesStart = null;
 
         for (ScoredAsset candidate : sorted) {
+            if (isDateOnly(candidate)) {
+                if (!series.isEmpty()) {
+                    result.addAll(bestOf(series));
+                    series = new ArrayList<>();
+                    seriesStart = null;
+                }
+                result.addAll(bestOf(List.of(candidate)));
+                continue;
+            }
             Instant takenAt = candidate.asset().takenAt();
             if (seriesStart == null || Duration.between(seriesStart, takenAt).compareTo(dedupWindow) <= 0) {
                 if (seriesStart == null) {
@@ -73,6 +92,14 @@ public class SeriesDeduplicator implements Deduplicator {
             result.addAll(bestOf(series));
         }
         return List.copyOf(result);
+    }
+
+    private boolean isDateOnly(ScoredAsset scored) {
+        ImmichAsset asset = scored.asset();
+        LocalTime localTime = asset.localDateTime() != null
+                ? asset.localDateTime().toLocalTime()
+                : asset.takenAt().atZone(zone).toLocalTime();
+        return localTime.equals(LocalTime.MIDNIGHT);
     }
 
     private List<ScoredAsset> bestOf(List<ScoredAsset> series) {
