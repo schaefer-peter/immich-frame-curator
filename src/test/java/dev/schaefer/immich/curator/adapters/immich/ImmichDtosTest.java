@@ -19,7 +19,7 @@ class ImmichDtosTest {
                   "assets": {
                     "count": 1,
                     "nextCursor": "cursor-2",
-                    "nextPage": null,
+                    "nextPage": "2",
                     "total": 1,
                     "items": [
                       {
@@ -47,7 +47,7 @@ class ImmichDtosTest {
         ImmichDtos.SearchResponse response = objectMapper.readValue(payload, ImmichDtos.SearchResponse.class);
 
         assertNotNull(response.assets());
-        assertEquals("cursor-2", response.assets().nextCursor());
+        assertEquals("2", response.assets().nextPage());
         assertEquals(1, response.assets().count());
         assertEquals(1, response.assets().items().size());
 

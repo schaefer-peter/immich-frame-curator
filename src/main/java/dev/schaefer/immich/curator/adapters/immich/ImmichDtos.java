@@ -12,7 +12,7 @@ public final class ImmichDtos {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record SearchRequest(
-            String cursor,
+            Integer page,
             Integer size,
             String type,
             Boolean withStacked) {
@@ -25,7 +25,7 @@ public final class ImmichDtos {
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record SearchAssets(
             List<Asset> items,
-            String nextCursor,
+            String nextPage,
             Integer count) {
     }
 

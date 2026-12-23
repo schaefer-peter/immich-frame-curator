@@ -74,6 +74,49 @@ class SeasonalWindowFilterTest {
     }
 
     @Test
+    void rejectsImplausibleCaptureYears() {
+        LocalDate target = LocalDate.of(2026, 12, 22);
+        SeasonalWindowFilter filter = new SeasonalWindowFilter(14, false, true, null, null);
+        ImmichAsset future = new ImmichAsset(
+                "future",
+                "IMAGE",
+                "future.jpg",
+                Instant.parse("2024-12-31T10:00:00Z"),
+                false,
+                false,
+                false,
+                4000,
+                3000,
+                LocalDateTime.of(4501, 1, 1, 0, 0));
+        ImmichAsset ancient = new ImmichAsset(
+                "ancient",
+                "IMAGE",
+                "ancient.jpg",
+                Instant.parse("2024-12-31T10:00:00Z"),
+                false,
+                false,
+                false,
+                4000,
+                3000,
+                LocalDateTime.of(1899, 12, 31, 23, 0));
+        ImmichAsset valid = new ImmichAsset(
+                "valid",
+                "IMAGE",
+                "valid.jpg",
+                Instant.parse("2024-12-31T10:00:00Z"),
+                false,
+                false,
+                false,
+                4000,
+                3000,
+                LocalDateTime.of(2024, 12, 31, 10, 0));
+
+        assertFalse(filter.matches(future, target));
+        assertFalse(filter.matches(ancient, target));
+        assertTrue(filter.matches(valid, target));
+    }
+
+    @Test
     void excludesArchivedTrashedAndVideosWhenConfigured() {
         SeasonalWindowFilter filter = new SeasonalWindowFilter(14, false, true, null, null);
         ImmichAsset valid = asset("valid", "IMAGE", SEASON_INSTANT, false, false, false);
