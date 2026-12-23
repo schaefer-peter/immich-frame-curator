@@ -18,6 +18,9 @@ Minimal Java 21 + Gradle + Quarkus scaffold for a seasonal photo curator that re
 
 # Build
 ./gradlew build
+
+# Run a single dry-run curation pass
+java -jar build/quarkus-app/quarkus-run.jar --dry-run
 ```
 
 ## Contributing
@@ -41,7 +44,8 @@ Changes go through pull requests. CI runs the tests and build for every pull req
 | `curator.exclude-videos` | `CURATOR_EXCLUDE_VIDEOS` | `true` | Exclude video assets |
 | `curator.min-width` | `CURATOR_MIN_WIDTH` | unset | Optional minimum width filter |
 | `curator.min-height` | `CURATOR_MIN_HEIGHT` | unset | Optional minimum height filter |
-| `curator.staging.directory` | `STAGING_DIR` | `./staging` | Local staging directory |
+| `curator.dry-run` | `CURATOR_DRY_RUN` | `true` | Default dry-run mode for CLI runs |
+| `curator.staging-dir` | `CURATOR_STAGING_DIR` | `./staging` | Local staging directory |
 
 The Immich integration only reads asset metadata from `POST /api/search/metadata`; image binaries are not downloaded. `SeasonalCuratorService.run()` uses the injected clock and configured `FrameSink` in dry-run mode by default. Live syncs record `lastShownAt`, `uploadedAssets`, burst deduplication, cooldown state, and `lastSuccessfulRunDate` in the JSON state file. A second live run on the same local calendar date is skipped unless explicitly forced with `run(dryRun, true)`.
 
