@@ -35,7 +35,9 @@ class SeasonalWindowFilterTest {
         assertEquals(List.of("jan-3", "dec-10", "jan-5"), matched.stream().map(ImmichAsset::id).toList());
 
         List<ScoredAsset> scored = filter.score(List.of(jan3, dec10, june), REFERENCE);
-        Set<String> scoredIds = scored.stream().map(scoredAsset -> scoredAsset.asset().id()).collect(Collectors.toSet());
+        Set<String> scoredIds = scored.stream()
+                .map(scoredAsset -> scoredAsset.asset().id())
+                .collect(Collectors.toSet());
         assertEquals(Set.of("jan-3", "dec-10"), scoredIds);
     }
 

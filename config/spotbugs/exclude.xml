@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<FindBugsFilter>
+    <!--
+      Immich DTO records are deserialized by Jackson and intentionally expose their fields.
+      Domain records defensively copy their collections in compact constructors.
+    -->
+    <Match>
+        <Package name="dev.schaefer.immich.curator.adapters.immich"/>
+        <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
+    </Match>
+    <!--
+      Narrow exclusions for CDI-managed singleton collaborators stored by explicit constructor
+      injection. These services/interfaces are shared CDI beans, not mutable data owned by callers.
+    -->
+    <Match>
+        <Class name="dev.schaefer.immich.curator.adapters.sink.LocalStagingSink"/>
+        <Field name="objectMapper"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="dev.schaefer.immich.curator.adapters.sink.ManifestWriter"/>
+        <Field name="objectMapper"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
+        <Class name="dev.schaefer.immich.curator.adapters.sink.ManifestReader"/>
+        <Field name="objectMapper"/>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+    </Match>
+    <!--
+      CDI-managed services validate constructor arguments eagerly. They are not designed for
+      subclassing with finalizers, so SpotBugs' finalizer-attack warning is not actionable here.
+    -->
+    <Match>
+        <Bug pattern="CT_CONSTRUCTOR_THROW"/>
+    </Match>
+</FindBugsFilter>

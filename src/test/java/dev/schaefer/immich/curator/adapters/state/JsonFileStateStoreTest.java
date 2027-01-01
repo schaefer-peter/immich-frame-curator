@@ -63,28 +63,30 @@ class JsonFileStateStoreTest {
         Path stateFile = tempDir.resolve("state.json");
         JsonFileStateStore store = new JsonFileStateStore(stateFile, objectMapper);
         String[] invalidDocuments = {
-            "",
-            "null",
-            "[]",
-            "{}",
-            "{\"foo\":1}",
-            "{\"schemaVersion\":2,\"sinkId\":\"local-staging\",\"updatedAt\":\"2026-12-01T00:00:00Z\",\"assets\":[]}",
-            "{\"schemaVersion\":3,\"lastShownAt\":{},\"uploadedAssets\":[],\"pendingUploads\":[]}",
-            "{\"schemaVersion\":3,\"lastSuccessfulRunDate\":\"not-a-date\",\"lastShownAt\":{},\"uploadedAssets\":[],\"pendingUploads\":[]}",
-            "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":[]}",
-            "{\"schemaVersion\":1,\"lastShownAt\":{},\"uploadedAssets\":{},\"extra\":true}",
-            "{\"schemaVersion\":2,\"lastShownAt\":[],\"uploadedAssets\":[],\"pendingUploads\":[]}",
-            "{\"lastShownAt\":{}}",
-            "{\"schemaVersion\":2,\"lastShownAt\":{\"a\":null},\"uploadedAssets\":[],\"pendingUploads\":[]}",
-            "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":{},\"pendingUploads\":[]}",
-            "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":[{}],\"pendingUploads\":[]}",
-            "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":[],\"pendingUploads\":[{}]}",
-            "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":["
-                    + "{\"immichAssetId\":\"a\",\"sinkId\":\"s\",\"sinkAssetId\":\"x\",\"batchId\":\"b\","
-                    + "\"uploadedAt\":\"2026-12-01T10:05:00Z\"},"
-                    + "{\"immichAssetId\":\"b\",\"sinkId\":\"s\",\"sinkAssetId\":\"x\",\"batchId\":\"b\","
-                    + "\"uploadedAt\":\"2026-12-01T10:05:00Z\"}],\"pendingUploads\":[]}",
-            "{\"lastShownAt\":"
+                "",
+                "null",
+                "[]",
+                "{}",
+                "{\"foo\":1}",
+                "{\"schemaVersion\":2,\"sinkId\":\"local-staging\","
+                        + "\"updatedAt\":\"2026-12-01T00:00:00Z\",\"assets\":[]}",
+                "{\"schemaVersion\":3,\"lastShownAt\":{},\"uploadedAssets\":[],\"pendingUploads\":[]}",
+                "{\"schemaVersion\":3,\"lastSuccessfulRunDate\":\"not-a-date\",\"lastShownAt\":{},"
+                        + "\"uploadedAssets\":[],\"pendingUploads\":[]}",
+                "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":[]}",
+                "{\"schemaVersion\":1,\"lastShownAt\":{},\"uploadedAssets\":{},\"extra\":true}",
+                "{\"schemaVersion\":2,\"lastShownAt\":[],\"uploadedAssets\":[],\"pendingUploads\":[]}",
+                "{\"lastShownAt\":{}}",
+                "{\"schemaVersion\":2,\"lastShownAt\":{\"a\":null},\"uploadedAssets\":[],\"pendingUploads\":[]}",
+                "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":{},\"pendingUploads\":[]}",
+                "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":[{}],\"pendingUploads\":[]}",
+                "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":[],\"pendingUploads\":[{}]}",
+                "{\"schemaVersion\":2,\"lastShownAt\":{},\"uploadedAssets\":["
+                        + "{\"immichAssetId\":\"a\",\"sinkId\":\"s\",\"sinkAssetId\":\"x\",\"batchId\":\"b\","
+                        + "\"uploadedAt\":\"2026-12-01T10:05:00Z\"},"
+                        + "{\"immichAssetId\":\"b\",\"sinkId\":\"s\",\"sinkAssetId\":\"x\",\"batchId\":\"b\","
+                        + "\"uploadedAt\":\"2026-12-01T10:05:00Z\"}],\"pendingUploads\":[]}",
+                "{\"lastShownAt\":"
         };
 
         for (String invalidDocument : invalidDocuments) {
@@ -98,12 +100,12 @@ class JsonFileStateStoreTest {
     void migratesLegacyAndV1StateKeepingCooldownAndDroppingUnsafeUploads() throws IOException {
         Path stateFile = tempDir.resolve("state.json");
         String[] oldDocuments = {
-            "{\"lastShownAt\":{\"asset-a\":\"2026-12-01T10:00:00Z\"},"
-                    + "\"uploadedAssets\":{\"asset-a\":{\"sinkAssetId\":\"sink-asset-1\","
-                    + "\"batchId\":\"batch-1\",\"uploadedAt\":\"2026-12-01T10:05:00Z\"}}}",
-            "{\"schemaVersion\":1,\"lastShownAt\":{\"asset-a\":\"2026-12-01T10:00:00Z\"},"
-                    + "\"uploadedAssets\":{\"asset-a\":{\"sinkAssetId\":\"sink-asset-1\","
-                    + "\"batchId\":\"batch-1\",\"uploadedAt\":\"2026-12-01T10:05:00Z\"}}}"
+                "{\"lastShownAt\":{\"asset-a\":\"2026-12-01T10:00:00Z\"},"
+                        + "\"uploadedAssets\":{\"asset-a\":{\"sinkAssetId\":\"sink-asset-1\","
+                        + "\"batchId\":\"batch-1\",\"uploadedAt\":\"2026-12-01T10:05:00Z\"}}}",
+                "{\"schemaVersion\":1,\"lastShownAt\":{\"asset-a\":\"2026-12-01T10:00:00Z\"},"
+                        + "\"uploadedAssets\":{\"asset-a\":{\"sinkAssetId\":\"sink-asset-1\","
+                        + "\"batchId\":\"batch-1\",\"uploadedAt\":\"2026-12-01T10:05:00Z\"}}}"
         };
         JsonFileStateStore store = new JsonFileStateStore(stateFile, objectMapper);
 
