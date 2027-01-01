@@ -522,5 +522,13 @@ rate-limit handling remains conservative and based on community observations. Se
 tests and `scripts/verify-e2e.sh` use fakes/fixtures only and make no live Aura,
 S3, Cognito, or Immich calls.
 
+## Credits and provenance
+
+The Aura Frames API has no official public upload API or SDK. The Java Aura adapter in
+this repository is an independent implementation based on public reverse-engineering
+work and community observations; see [CREDITS.md](CREDITS.md) for the community
+projects, their licenses, and the provenance of the API details. This project is
+licensed under the [MIT License](LICENSE).
+
 See [docs/adr/0001-architecture.md](docs/adr/0001-architecture.md) for the original
 architecture decisions.
