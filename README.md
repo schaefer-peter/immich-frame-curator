@@ -47,8 +47,10 @@ Changes go through pull requests. CI runs the tests and build for every pull req
 | `curator.exclude-videos` | `CURATOR_EXCLUDE_VIDEOS` | `true` | Exclude video assets |
 | `curator.exclude-screenshots` | `CURATOR_EXCLUDE_SCREENSHOTS` | `true` | Exclude screenshot assets by filename |
 | `curator.excluded-extensions` | `CURATOR_EXCLUDED_EXTENSIONS` | `nef,cr2,cr3,arw,dng,rw2,orf,raf,pef,srw` | Comma-separated filename extensions to exclude |
-| `curator.min-width` | `CURATOR_MIN_WIDTH` | unset | Optional minimum width filter |
-| `curator.min-height` | `CURATOR_MIN_HEIGHT` | unset | Optional minimum height filter |
+| `curator.min-width` | `CURATOR_MIN_WIDTH` | `800` | Minimum width filter (portrait-aware, compared against the shorter/longer side) |
+| `curator.min-height` | `CURATOR_MIN_HEIGHT` | `600` | Minimum height filter (portrait-aware, compared against the shorter/longer side) |
+| `curator.preferred-width` | `CURATOR_PREFERRED_WIDTH` | `1600` | Preferred frame width (Aura Frames Aspen: 1600 px) |
+| `curator.preferred-height` | `CURATOR_PREFERRED_HEIGHT` | `1200` | Preferred frame height (Aura Frames Aspen: 1200 px) |
 | `curator.dry-run` | `CURATOR_DRY_RUN` | `true` | Default dry-run mode for CLI runs |
 | `curator.staging-dir` | `CURATOR_STAGING_DIR` | `./staging` | Local staging directory |
 
