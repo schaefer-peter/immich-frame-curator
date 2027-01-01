@@ -1,6 +1,7 @@
 package dev.schaefer.immich.curator.application;
 
 import dev.schaefer.immich.curator.config.CuratorConfig;
+import dev.schaefer.immich.curator.domain.CaptureDates;
 import dev.schaefer.immich.curator.domain.CuratorState;
 import dev.schaefer.immich.curator.domain.FrameAsset;
 import dev.schaefer.immich.curator.domain.FrameBatch;
@@ -13,6 +14,7 @@ import dev.schaefer.immich.curator.ports.FrameCleanupResult;
 import dev.schaefer.immich.curator.ports.FrameSink;
 import dev.schaefer.immich.curator.ports.FrameSyncResult;
 import dev.schaefer.immich.curator.ports.ImmichAssetSource;
+import dev.schaefer.immich.manifest.ManifestWindow;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import java.time.Clock;
@@ -34,6 +36,8 @@ import java.util.stream.Collectors;
 @ApplicationScoped
 public class SeasonalCuratorService {
 
+    public static final int DEFAULT_WINDOW_DAYS = 14;
+
     private final ImmichAssetSource assetSource;
     private final TimeWindowScorer scorer;
     private final Deduplicator deduplicator;
@@ -45,6 +49,7 @@ public class SeasonalCuratorService {
     private final int batchSize;
     private final int maxPerDay;
     private final int maxPerYear;
+    private final int windowDays;
 
     @Inject
     public SeasonalCuratorService(
@@ -67,6 +72,7 @@ public class SeasonalCuratorService {
                 ZoneId.of(config.timezone()),
                 config.maxPerDay(),
                 config.maxPerYear(),
+                config.windowDays(),
                 clock);
     }
 
@@ -129,6 +135,34 @@ public class SeasonalCuratorService {
             int maxPerDay,
             int maxPerYear,
             Clock clock) {
+        this(
+                assetSource,
+                scorer,
+                deduplicator,
+                cooldownPolicy,
+                stateStore,
+                frameSink,
+                batchSize,
+                zone,
+                maxPerDay,
+                maxPerYear,
+                DEFAULT_WINDOW_DAYS,
+                clock);
+    }
+
+    public SeasonalCuratorService(
+            ImmichAssetSource assetSource,
+            TimeWindowScorer scorer,
+            Deduplicator deduplicator,
+            CooldownPolicy cooldownPolicy,
+            CuratorStateStore stateStore,
+            FrameSink frameSink,
+            int batchSize,
+            ZoneId zone,
+            int maxPerDay,
+            int maxPerYear,
+            int windowDays,
+            Clock clock) {
         this.assetSource = Objects.requireNonNull(assetSource, "assetSource");
         this.scorer = Objects.requireNonNull(scorer, "scorer");
         this.deduplicator = Objects.requireNonNull(deduplicator, "deduplicator");
@@ -140,9 +174,13 @@ public class SeasonalCuratorService {
         if (batchSize < 1) {
             throw new IllegalArgumentException("batchSize must be at least 1");
         }
+        if (windowDays < 0) {
+            throw new IllegalArgumentException("windowDays must not be negative");
+        }
         this.batchSize = batchSize;
         this.maxPerDay = maxPerDay;
         this.maxPerYear = maxPerYear;
+        this.windowDays = windowDays;
     }
 
     public CuratorRunResult run() {
@@ -204,14 +242,22 @@ public class SeasonalCuratorService {
                     selection);
         }
         List<FrameAsset> assets = selected.stream()
-                .map(scored -> new FrameAsset(
-                        scored.asset().id(),
-                        scored.asset().fileName(),
-                        scored.asset().takenAt()))
+                .map(scored -> {
+                    ImmichAsset asset = scored.asset();
+                    return new FrameAsset(
+                            asset.id(),
+                            asset.fileName(),
+                            asset.takenAt(),
+                            asset.width(),
+                            asset.height(),
+                            CaptureDates.resolve(asset, zone));
+                })
                 .toList();
+        ManifestWindow window =
+                new ManifestWindow(LocalDate.ofInstant(now, zone), windowDays, windowDays);
         if (dryRun) {
             FrameSyncResult syncResult = frameSink.sync(
-                    new FrameBatch(assets, now),
+                    new FrameBatch(batchId, assets, now, window),
                     true,
                     upload -> {
                         throw new IllegalStateException(
@@ -229,7 +275,7 @@ public class SeasonalCuratorService {
         Map<String, String> confirmedSinkAssetIds = new HashMap<>();
         CuratorState[] currentState = {state};
         FrameSyncResult syncResult = frameSink.sync(
-                new FrameBatch(assets, now),
+                new FrameBatch(batchId, assets, now, window),
                 false,
                 upload -> {
                     if (upload == null
@@ -254,20 +300,29 @@ public class SeasonalCuratorService {
                 });
         Objects.requireNonNull(syncResult, "syncResult");
         if (syncResult.applied()) {
-            for (ScoredAsset scored : selected) {
-                String immichAssetId = scored.asset().id();
-                if (confirmedSinkAssetIds.containsKey(immichAssetId)) {
-                    continue;
+            if (frameSink.confirmsUploads()) {
+                for (ScoredAsset scored : selected) {
+                    String immichAssetId = scored.asset().id();
+                    if (confirmedSinkAssetIds.containsKey(immichAssetId)) {
+                        continue;
+                    }
+                    String sinkAssetId = syncResult.sinkAssetIds().get(immichAssetId);
+                    if (sinkAssetId == null || sinkAssetId.isBlank()) {
+                        throw new IllegalStateException("Sink " + sinkId
+                                + " reported an applied sync without a sink asset id for " + immichAssetId);
+                    }
+                    confirmedSinkAssetIds.put(immichAssetId, sinkAssetId);
+                    currentState[0] = recordUpload(
+                            currentState[0],
+                            new UploadedAsset(immichAssetId, sinkId, sinkAssetId, batchId, now));
+                    stateStore.save(currentState[0], false);
                 }
-                String sinkAssetId = syncResult.sinkAssetIds().get(immichAssetId);
-                if (sinkAssetId == null || sinkAssetId.isBlank()) {
-                    throw new IllegalStateException("Sink " + sinkId
-                            + " reported an applied sync without a sink asset id for " + immichAssetId);
-                }
-                confirmedSinkAssetIds.put(immichAssetId, sinkAssetId);
-                currentState[0] = recordUpload(
+            } else {
+                currentState[0] = retainPendingForStagedAssets(
                         currentState[0],
-                        new UploadedAsset(immichAssetId, sinkId, sinkAssetId, batchId, now));
+                        sinkId,
+                        selectedIds,
+                        Set.copyOf(syncResult.assetIds()));
                 stateStore.save(currentState[0], false);
             }
             currentState[0] = recordSuccessfulRun(currentState[0], today);
@@ -404,6 +459,23 @@ public class SeasonalCuratorService {
                 pendingUploads.add(new PendingUpload(immichAssetId, sinkId, batchId, now));
             }
         }
+        return new CuratorState(
+                state.lastShownAt(),
+                state.uploadedAssets(),
+                pendingUploads,
+                state.lastSuccessfulRunDate());
+    }
+
+    private static CuratorState retainPendingForStagedAssets(
+            CuratorState state,
+            String sinkId,
+            Set<String> selectedIds,
+            Set<String> stagedIds) {
+        List<PendingUpload> pendingUploads = state.pendingUploads().stream()
+                .filter(pending -> !sinkId.equals(pending.sinkId())
+                        || !selectedIds.contains(pending.immichAssetId())
+                        || stagedIds.contains(pending.immichAssetId()))
+                .toList();
         return new CuratorState(
                 state.lastShownAt(),
                 state.uploadedAssets(),

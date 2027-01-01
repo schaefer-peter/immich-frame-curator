@@ -10,6 +10,15 @@ public interface FrameSink {
     String id();
 
     /**
+     * Whether sync confirms Aura uploads via onUploaded or FrameSyncResult sink asset IDs.
+     * Staging-only sinks return false and leave upload confirmation to sidecar result
+     * reconciliation.
+     */
+    default boolean confirmsUploads() {
+        return true;
+    }
+
+    /**
      * Stages or syncs a batch. With dryRun = true no files or remote state may change and
      * onUploaded must not be invoked. For live syncs, invoke onUploaded after each asset is
      * uploaded so the caller can persist it immediately. Exceptions thrown by onUploaded must

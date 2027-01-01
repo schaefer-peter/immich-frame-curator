@@ -1,5 +1,6 @@
 package dev.schaefer.immich.curator.adapters.immich;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -8,6 +9,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import dev.schaefer.immich.curator.application.SeasonalWindowFilter;
 import dev.schaefer.immich.curator.config.ImmichConfig;
 import dev.schaefer.immich.curator.domain.ImmichAsset;
+import jakarta.ws.rs.ProcessingException;
+import jakarta.ws.rs.core.Response;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -18,12 +22,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
 class ImmichRestAssetSourceTest {
 
     private static final Clock CLOCK =
             Clock.fixed(Instant.parse("2026-12-22T12:00:00Z"), ZoneOffset.UTC);
+    private static final byte[] IMAGE_BYTES = "image-bytes".getBytes(StandardCharsets.UTF_8);
 
     @Test
     void prefersLocalDateTimeAndFallsBackToFileCreatedAtInConfiguredTimezone() {
@@ -149,9 +155,96 @@ class ImmichRestAssetSourceTest {
         assertEquals(3, result.skippedImplausibleDates());
     }
 
+    @Test
+    void downloadOriginalRetriesTransientFailuresThenSucceeds() {
+        AtomicInteger attempts = new AtomicInteger();
+        ImmichDownloadClient downloadClient = (apiKey, assetId) -> {
+            assertEquals("test-key", apiKey);
+            assertEquals("asset-a", assetId);
+            int attempt = attempts.incrementAndGet();
+            if (attempt < 3) {
+                return Response.status(503).build();
+            }
+            return Response.ok(IMAGE_BYTES).build();
+        };
+        ImmichRestAssetSource source = sourceWithDownload(downloadClient, 3);
+
+        Optional<byte[]> bytes = source.downloadOriginal("asset-a");
+
+        assertTrue(bytes.isPresent());
+        assertArrayEquals(IMAGE_BYTES, bytes.get());
+        assertEquals(3, attempts.get());
+    }
+
+    @Test
+    void downloadOriginalRetriesNetworkErrorsAndRateLimits() {
+        AtomicInteger attempts = new AtomicInteger();
+        ImmichDownloadClient downloadClient = (apiKey, assetId) -> {
+            int attempt = attempts.incrementAndGet();
+            if (attempt == 1) {
+                throw new ProcessingException("connection reset");
+            }
+            if (attempt == 2) {
+                return Response.status(429).build();
+            }
+            return Response.ok(IMAGE_BYTES).build();
+        };
+        ImmichRestAssetSource source = sourceWithDownload(downloadClient, 3);
+
+        Optional<byte[]> bytes = source.downloadOriginal("asset-a");
+
+        assertTrue(bytes.isPresent());
+        assertArrayEquals(IMAGE_BYTES, bytes.get());
+        assertEquals(3, attempts.get());
+    }
+
+    @Test
+    void downloadOriginalSkipsPermanentlyFailedAssetWithoutRetrying() {
+        AtomicInteger attempts = new AtomicInteger();
+        ImmichDownloadClient downloadClient = (apiKey, assetId) -> {
+            attempts.incrementAndGet();
+            return Response.status(404).build();
+        };
+        ImmichRestAssetSource source = sourceWithDownload(downloadClient, 3);
+
+        Optional<byte[]> bytes = source.downloadOriginal("missing");
+
+        assertTrue(bytes.isEmpty());
+        assertEquals(1, attempts.get());
+    }
+
+    @Test
+    void downloadOriginalSkipsAssetAfterExhaustingTransientRetries() {
+        AtomicInteger attempts = new AtomicInteger();
+        ImmichDownloadClient downloadClient = (apiKey, assetId) -> {
+            attempts.incrementAndGet();
+            return Response.status(500).build();
+        };
+        ImmichRestAssetSource source = sourceWithDownload(downloadClient, 3);
+
+        Optional<byte[]> bytes = source.downloadOriginal("flaky");
+
+        assertTrue(bytes.isEmpty());
+        assertEquals(3, attempts.get());
+    }
+
     private static ImmichRestAssetSource source(List<ImmichDtos.Asset> items, ZoneId zone) {
         ImmichApiClient client = (apiKey, request) -> response(items, null);
         return new ImmichRestAssetSource(client, config(), zone, 100, CLOCK);
+    }
+
+    private static ImmichRestAssetSource sourceWithDownload(
+            ImmichDownloadClient downloadClient, int maxAttempts) {
+        ImmichApiClient searchClient = (apiKey, request) -> response(List.of(), null);
+        return new ImmichRestAssetSource(
+                searchClient,
+                downloadClient,
+                config(),
+                ZoneOffset.UTC,
+                10,
+                CLOCK,
+                maxAttempts,
+                0);
     }
 
     private static ImmichDtos.SearchResponse response(
