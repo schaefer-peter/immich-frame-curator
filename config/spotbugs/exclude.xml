@@ -18,12 +18,12 @@
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="dev.schaefer.immich.curator.adapters.sink.ManifestWriter"/>
+        <Class name="dev.schaefer.immich.manifest.ManifestWriter"/>
         <Field name="objectMapper"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="dev.schaefer.immich.curator.adapters.sink.ManifestReader"/>
+        <Class name="dev.schaefer.immich.manifest.ManifestReader"/>
         <Field name="objectMapper"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
