@@ -300,9 +300,10 @@ sudo chown -R 10001:10001 /volume1/docker/immich-frame-curator/data
 ```
 
 Create `/volume1/docker/immich-frame-curator/.env` (`chmod 600`, not committed) from
-the repository's [`.env.example`](.env.example). Fill in the Immich connection, host
-paths, adapter selection, and Aura credentials/frame allowlist placeholders. Optional
-overrides are listed in that template; defaults are documented in the tables above.
+the repository's [`.env.example`](.env.example). Fill in the Immich connection, adapter
+selection, and Aura credentials/frame allowlist placeholders; uncomment the example
+host paths if you use the Synology layout above. Optional overrides are listed in that
+template; defaults are documented in the tables above.
 
 Compose requires `IMMICH_BASE_URL`, `IMMICH_API_KEY` and `SIDECAR_ADAPTER` using
 `${VAR:?...}` interpolation, so missing values fail before a container starts.

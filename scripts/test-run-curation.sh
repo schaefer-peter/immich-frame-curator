@@ -415,14 +415,14 @@ test_env_example_variables_match_compose() {
     fail ".env.example is missing"
     return
   fi
-  compose_vars="$(grep -oE '\$\{[A-Z0-9_]+' "$COMPOSE_FILE" | sed 's/^\${//' | grep -vx 'VAR' | sort -u)"
+  compose_vars="$(sed '/^[[:space:]]*#/d' "$COMPOSE_FILE" | grep -oE '\$\{[A-Z0-9_]+' | sed 's/^\${//' | sort -u)"
   env_vars="$(grep -oE '^#?[[:space:]]*[A-Z0-9_]+=' "$env_file" | sed -E 's/^#?[[:space:]]*//; s/=$//' | sort -u)"
   if [[ "$compose_vars" != "$env_vars" ]]; then
     missing="$(comm -23 <(printf '%s\n' "$compose_vars") <(printf '%s\n' "$env_vars") | tr '\n' ' ')"
     extra="$(comm -13 <(printf '%s\n' "$compose_vars") <(printf '%s\n' "$env_vars") | tr '\n' ' ')"
     fail ".env.example variables differ from docker-compose.yml (missing: ${missing:-none}; extra: ${extra:-none})"
   fi
-  required_vars="$(grep -oE '\$\{[A-Z0-9_]+:\?' "$COMPOSE_FILE" | sed -E 's/^\$\{//; s/:\?$//' | grep -vx 'VAR' | sort -u)"
+  required_vars="$(sed '/^[[:space:]]*#/d' "$COMPOSE_FILE" | grep -oE '\$\{[A-Z0-9_]+:\?' | sed -E 's/^\$\{//; s/:\?$//' | sort -u)"
   while IFS= read -r var; do
     if [[ -z "$var" ]]; then
       continue
@@ -436,7 +436,34 @@ test_env_example_variables_match_compose() {
   fi
 }
 
+test_readme_env_defaults_match_compose() {
+  local compose_defaults var compose_default readme_default
+  compose_defaults="$(sed -n 's/^[[:space:]]*\([A-Z0-9_]*\): "\${[A-Z0-9_]*:-\([^}]*\)}"$/\1=\2/p' "$COMPOSE_FILE")"
+  while IFS='=' read -r var compose_default; do
+    if [[ -z "$var" ]]; then
+      continue
+    fi
+    # Compose deliberately overrides the application default for CURATOR_DRY_RUN;
+    # README documents the application default and notes the Compose override.
+    if [[ "$var" == "CURATOR_DRY_RUN" ]]; then
+      continue
+    fi
+    # An empty Compose default leaves the application default in effect; README
+    # documents that effective default (or "unset" when there is none).
+    if [[ -z "$compose_default" ]]; then
+      continue
+    fi
+    readme_default="$(awk -F'|' -v var="$var" '$0 ~ "^\\| `" var "` \\|" { col=$3; gsub(/^ +| +$/, "", col); gsub(/`/, "", col); print col; exit }' "$REPO_ROOT/README.md")"
+    if [[ -z "$readme_default" ]]; then
+      fail "README configuration table is missing default for ${var}"
+    elif [[ "$readme_default" != "$compose_default" ]]; then
+      fail "README default for ${var} (${readme_default}) differs from docker-compose.yml (${compose_default})"
+    fi
+  done <<< "$compose_defaults"
+}
+
 run_test env_example_variables_match_compose test_env_example_variables_match_compose
+run_test readme_env_defaults_match_compose test_readme_env_defaults_match_compose
 
 run_test missing_manifest_and_new_batch_runs_post_sidecar test_missing_manifest_and_new_batch_runs_post_sidecar
 run_test open_batch_retry_then_curator_exit_3_is_expected_skip test_open_batch_retry_then_curator_exit_3_is_expected_skip
