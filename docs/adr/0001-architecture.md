@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-22
+- Refined by: [ADR 0002: Aura Frame integration through a staging handoff and isolated sidecar](0002-aura-integration.md) (Aura delivery moves behind the sidecar's `UploadPort`; isolation intent unchanged)
 
 ## Context
 
