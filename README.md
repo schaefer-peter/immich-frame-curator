@@ -299,30 +299,10 @@ sudo mkdir -p /volume1/docker/immich-frame-curator/data/{staging,state,export}
 sudo chown -R 10001:10001 /volume1/docker/immich-frame-curator/data
 ```
 
-Create `/volume1/docker/immich-frame-curator/.env` (`chmod 600`, not committed):
-
-```dotenv
-# Required compose settings
-IMMICH_BASE_URL=http://immich.lan:2283
-IMMICH_API_KEY=replace-with-readonly-immich-api-key
-STAGING_HOST_DIR=/volume1/docker/immich-frame-curator/data/staging
-STATE_HOST_DIR=/volume1/docker/immich-frame-curator/data/state
-EXPORT_HOST_DIR=/volume1/docker/immich-frame-curator/data/export
-
-# Pick one adapter explicitly: aura-api, manual-export, or dry-run
-SIDECAR_ADAPTER=aura-api
-
-# Required when SIDECAR_ADAPTER=aura-api with login disabled (default)
-AURA_FRAME_ID=replace-with-allowlisted-frame-id
-AURA_FRAME_ALLOWLIST=replace-with-allowlisted-frame-id
-AURA_USER_ID=replace-with-aura-user-id
-AURA_AUTH_TOKEN=replace-with-aura-auth-token
-
-# Optional site overrides (defaults shown in tables above)
-CURATOR_TIMEZONE=UTC
-CURATOR_DRY_RUN=false
-CURATOR_CLEANUP_POLICY=replace-tracked
-```
+Create `/volume1/docker/immich-frame-curator/.env` (`chmod 600`, not committed) from
+the repository's [`.env.example`](.env.example). Fill in the Immich connection, host
+paths, adapter selection, and Aura credentials/frame allowlist placeholders. Optional
+overrides are listed in that template; defaults are documented in the tables above.
 
 Compose requires `IMMICH_BASE_URL`, `IMMICH_API_KEY` and `SIDECAR_ADAPTER` using
 `${VAR:?...}` interpolation, so missing values fail before a container starts.
@@ -524,7 +504,8 @@ S3, Cognito, or Immich calls.
 
 ## Credits and provenance
 
-The Aura Frames API is unofficial and was reverse-engineered by the community; see
+The Aura API is unofficial and was reverse-engineered by the community. The Java Aura
+API adapter in this repository is an independent implementation; see
 [CREDITS.md](CREDITS.md) for the referenced projects, their licenses, and provenance.
 This project is licensed under the [MIT License](LICENSE).
 

@@ -5,12 +5,12 @@ repository is an independent Java implementation; the reverse-engineered API beh
 observed request/response shapes, and the manual spike baseline came from community
 projects.
 
-| Project | License | Role |
-| --- | --- | --- |
-| [`zmanowar/auraframes`](https://github.com/zmanowar/auraframes) | MIT | Original reverse-engineering of the Aura Frames app API (authentication, frame/asset models, upload flow, Cognito/S3 details). |
-| [`coredmp95/pushframe`](https://github.com/coredmp95/pushframe) | MIT (fork additions) | Maintained fork of `zmanowar/auraframes`; used as the baseline client for the manual Aura Aspen spike and its observed behavior. |
-| [`louiekotler/aura-frame-uploader`](https://github.com/louiekotler/aura-frame-uploader) | MIT | Community CLI reference for upload behavior, image preparation constraints, frame allowlisting, and presentation/crop handling. |
-| [`bp1222/auraframes-api`](https://github.com/bp1222/auraframes-api) | LGPL-2.1 | OpenAPI/documentation reference only; no code incorporated. |
+| Project | Attribution | License | Role |
+| --- | --- | --- | --- |
+| [`zmanowar/auraframes`](https://github.com/zmanowar/auraframes) | Zach (zmanowar) | MIT | Original reverse-engineering of the Aura Frames app API (authentication, frame/asset models, upload flow, Cognito/S3 details). |
+| [`coredmp95/pushframe`](https://github.com/coredmp95/pushframe) | Fabrice DIDIERJEAN (coredmp95), based on `zmanowar/auraframes` | MIT (fork additions) | Maintained fork of `zmanowar/auraframes`; used as the baseline client for the manual Aura Aspen spike and its observed behavior. |
+| [`louiekotler/aura-frame-uploader`](https://github.com/louiekotler/aura-frame-uploader) | Louie Kotler | MIT | Community CLI reference for upload behavior, image preparation constraints, frame allowlisting, and presentation/crop handling. |
+| [`bp1222/auraframes-api`](https://github.com/bp1222/auraframes-api) | bp1222 | LGPL-2.1 | OpenAPI/documentation reference only; no code incorporated. |
 
 ## License notes
 

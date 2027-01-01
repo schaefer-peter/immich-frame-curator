@@ -431,6 +431,9 @@ test_env_example_variables_match_compose() {
       fail ".env.example must define required variable ${var} uncommented"
     fi
   done <<< "$required_vars"
+  if ! grep -Fq '.env.example' "$REPO_ROOT/README.md"; then
+    fail "README must reference .env.example instead of duplicating the env template"
+  fi
 }
 
 run_test env_example_variables_match_compose test_env_example_variables_match_compose
