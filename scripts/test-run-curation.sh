@@ -408,6 +408,33 @@ test_excluded_extensions_defaults_match_across_config_compose_and_readme() {
   done
 }
 
+test_env_example_variables_match_compose() {
+  local env_file="$REPO_ROOT/.env.example"
+  local compose_vars env_vars required_vars missing extra var
+  if [[ ! -f "$env_file" ]]; then
+    fail ".env.example is missing"
+    return
+  fi
+  compose_vars="$(grep -oE '\$\{[A-Z0-9_]+' "$COMPOSE_FILE" | sed 's/^\${//' | grep -vx 'VAR' | sort -u)"
+  env_vars="$(grep -oE '^#?[[:space:]]*[A-Z0-9_]+=' "$env_file" | sed -E 's/^#?[[:space:]]*//; s/=$//' | sort -u)"
+  if [[ "$compose_vars" != "$env_vars" ]]; then
+    missing="$(comm -23 <(printf '%s\n' "$compose_vars") <(printf '%s\n' "$env_vars") | tr '\n' ' ')"
+    extra="$(comm -13 <(printf '%s\n' "$compose_vars") <(printf '%s\n' "$env_vars") | tr '\n' ' ')"
+    fail ".env.example variables differ from docker-compose.yml (missing: ${missing:-none}; extra: ${extra:-none})"
+  fi
+  required_vars="$(grep -oE '\$\{[A-Z0-9_]+:\?' "$COMPOSE_FILE" | sed -E 's/^\$\{//; s/:\?$//' | grep -vx 'VAR' | sort -u)"
+  while IFS= read -r var; do
+    if [[ -z "$var" ]]; then
+      continue
+    fi
+    if ! grep -Eq "^${var}=" "$env_file"; then
+      fail ".env.example must define required variable ${var} uncommented"
+    fi
+  done <<< "$required_vars"
+}
+
+run_test env_example_variables_match_compose test_env_example_variables_match_compose
+
 run_test missing_manifest_and_new_batch_runs_post_sidecar test_missing_manifest_and_new_batch_runs_post_sidecar
 run_test open_batch_retry_then_curator_exit_3_is_expected_skip test_open_batch_retry_then_curator_exit_3_is_expected_skip
 run_test partial_pre_sidecar_then_curator_exit_3_returns_partial test_partial_pre_sidecar_then_curator_exit_3_returns_partial
