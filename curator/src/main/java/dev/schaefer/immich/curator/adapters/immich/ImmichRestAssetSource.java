@@ -2,12 +2,15 @@ package dev.schaefer.immich.curator.adapters.immich;
 
 import dev.schaefer.immich.curator.config.CuratorConfig;
 import dev.schaefer.immich.curator.config.ImmichConfig;
+import dev.schaefer.immich.curator.config.ImmichDownloadConfig;
 import dev.schaefer.immich.curator.config.ImmichSearchConfig;
 import dev.schaefer.immich.curator.domain.CaptureDates;
 import dev.schaefer.immich.curator.domain.ImmichAsset;
 import dev.schaefer.immich.curator.ports.ImmichAssetSource;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.core.Response;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -31,26 +34,36 @@ public class ImmichRestAssetSource implements ImmichAssetSource {
 
     private static final int PAGE_SIZE = 1000;
     private static final int DEFAULT_MAX_PAGES = 100;
+    private static final int DEFAULT_DOWNLOAD_ATTEMPTS = 3;
+    private static final long DEFAULT_DOWNLOAD_RETRY_DELAY_MS = 500;
 
     private final ImmichApiClient client;
+    private final ImmichDownloadClient downloadClient;
     private final ImmichConfig config;
     private final ZoneId zone;
     private final int maxPages;
     private final Clock clock;
+    private final int downloadMaxAttempts;
+    private final long downloadRetryDelayMs;
 
     @Inject
     public ImmichRestAssetSource(
             @RestClient ImmichApiClient client,
+            @RestClient ImmichDownloadClient downloadClient,
             ImmichConfig config,
             CuratorConfig curatorConfig,
             ImmichSearchConfig searchConfig,
+            ImmichDownloadConfig downloadConfig,
             Clock clock) {
         this(
                 client,
+                downloadClient,
                 config,
                 ZoneId.of(curatorConfig.timezone()),
                 searchConfig.maxPages(),
-                clock);
+                clock,
+                downloadConfig.maxAttempts(),
+                downloadConfig.retryDelayMs());
     }
 
     public ImmichRestAssetSource(ImmichApiClient client, ImmichConfig config) {
@@ -72,19 +85,143 @@ public class ImmichRestAssetSource implements ImmichAssetSource {
             ZoneId zone,
             int maxPages,
             Clock clock) {
+        this(
+                client,
+                unavailableDownloadClient(),
+                config,
+                zone,
+                maxPages,
+                clock,
+                DEFAULT_DOWNLOAD_ATTEMPTS,
+                DEFAULT_DOWNLOAD_RETRY_DELAY_MS);
+    }
+
+    public ImmichRestAssetSource(
+            ImmichApiClient client,
+            ImmichDownloadClient downloadClient,
+            ImmichConfig config,
+            ZoneId zone,
+            int maxPages,
+            Clock clock,
+            int downloadMaxAttempts,
+            long downloadRetryDelayMs) {
         this.client = Objects.requireNonNull(client, "client");
+        this.downloadClient = Objects.requireNonNull(downloadClient, "downloadClient");
         this.config = Objects.requireNonNull(config, "config");
         this.zone = Objects.requireNonNull(zone, "zone");
         if (maxPages < 1) {
             throw new IllegalArgumentException("maxPages must be at least 1");
         }
+        if (downloadMaxAttempts < 1) {
+            throw new IllegalArgumentException("downloadMaxAttempts must be at least 1");
+        }
+        if (downloadRetryDelayMs < 0) {
+            throw new IllegalArgumentException("downloadRetryDelayMs must not be negative");
+        }
         this.maxPages = maxPages;
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.downloadMaxAttempts = downloadMaxAttempts;
+        this.downloadRetryDelayMs = downloadRetryDelayMs;
     }
 
     @Override
     public List<ImmichAsset> fetchAssets() {
         return fetchWithStats().assets();
+    }
+
+    @Override
+    public Optional<byte[]> downloadOriginal(String assetId) {
+        if (isBlank(assetId)) {
+            return Optional.empty();
+        }
+        String apiKey = requireApiKey();
+        for (int attempt = 1; attempt <= downloadMaxAttempts; attempt++) {
+            Response response = null;
+            try {
+                response = downloadClient.downloadOriginal(apiKey, assetId);
+                if (response != null) {
+                    int status = response.getStatus();
+                    if (status >= 200 && status < 300) {
+                        byte[] bytes = response.readEntity(byte[].class);
+                        return Optional.of(bytes == null ? new byte[0] : bytes);
+                    }
+                    if (!isTransientStatus(status)) {
+                        LOG.warnf(
+                                "Skipping Immich asset %s: original download failed with HTTP %d",
+                                assetId,
+                                status);
+                        return Optional.empty();
+                    }
+                    LOG.warnf(
+                            "Transient HTTP %d downloading Immich asset %s (attempt %d/%d)",
+                            status,
+                            assetId,
+                            attempt,
+                            downloadMaxAttempts);
+                } else {
+                    LOG.warnf(
+                            "Empty response downloading Immich asset %s (attempt %d/%d)",
+                            assetId,
+                            attempt,
+                            downloadMaxAttempts);
+                }
+            } catch (RuntimeException failure) {
+                if (isPermanentFailure(failure)) {
+                    LOG.warnf(
+                            "Skipping Immich asset %s: original download failed permanently: %s",
+                            assetId,
+                            failure.getMessage());
+                    return Optional.empty();
+                }
+                LOG.warnf(
+                        failure,
+                        "Transient error downloading Immich asset %s (attempt %d/%d)",
+                        assetId,
+                        attempt,
+                        downloadMaxAttempts);
+            } finally {
+                if (response != null) {
+                    response.close();
+                }
+            }
+            if (attempt < downloadMaxAttempts && !sleepBeforeRetry()) {
+                break;
+            }
+        }
+        LOG.warnf(
+                "Skipping Immich asset %s: original download failed after %d attempt(s)",
+                assetId,
+                downloadMaxAttempts);
+        return Optional.empty();
+    }
+
+    private static ImmichDownloadClient unavailableDownloadClient() {
+        return (apiKey, assetId) -> Response.status(Response.Status.NOT_IMPLEMENTED).build();
+    }
+
+    private static boolean isTransientStatus(int status) {
+        return status == 408 || status == 429 || status >= 500;
+    }
+
+    private static boolean isPermanentFailure(RuntimeException failure) {
+        if (failure instanceof WebApplicationException webFailure) {
+            Response response = webFailure.getResponse();
+            return response != null && !isTransientStatus(response.getStatus());
+        }
+        return false;
+    }
+
+    private boolean sleepBeforeRetry() {
+        if (downloadRetryDelayMs == 0) {
+            return true;
+        }
+        try {
+            Thread.sleep(downloadRetryDelayMs);
+            return true;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 
     FetchResult fetchWithStats() {

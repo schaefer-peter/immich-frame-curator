@@ -20,8 +20,14 @@ import dev.schaefer.immich.curator.ports.FrameSink;
 import dev.schaefer.immich.curator.ports.FrameSyncResult;
 import dev.schaefer.immich.curator.ports.FrameUpload;
 import dev.schaefer.immich.curator.ports.ImmichAssetSource;
+import dev.schaefer.immich.manifest.CleanupPolicy;
+import dev.schaefer.immich.manifest.Manifest;
+import dev.schaefer.immich.manifest.ManifestItem;
+import dev.schaefer.immich.manifest.ManifestReader;
+import dev.schaefer.immich.manifest.ManifestWindow;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -62,12 +68,14 @@ class SeasonalCuratorServiceTest {
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Test
-    void dryRunLeavesStateAndStagingUntouchedWhileLiveRunPersists() {
+    void dryRunLeavesStateAndStagingUntouchedWhileLiveRunStagesWithoutConfirmingUploads()
+            throws IOException {
         Path stateFile = tempDir.resolve("data/state.json");
         Path stagingDirectory = tempDir.resolve("staging");
         JsonFileStateStore stateStore = new JsonFileStateStore(stateFile, objectMapper);
-        LocalStagingSink sink = new LocalStagingSink(stagingDirectory, objectMapper);
-        SeasonalCuratorService service = service(stateStore, sink, CLOCK, "asset-a");
+        ImmichAssetSource source = sourceWithDownloads(Set.of("asset-a"), "asset-a");
+        LocalStagingSink sink = new LocalStagingSink(stagingDirectory, objectMapper, source);
+        SeasonalCuratorService service = serviceWithSource(stateStore, sink, CLOCK, source);
 
         CuratorRunResult dryRun = service.run(true);
 
@@ -79,15 +87,73 @@ class SeasonalCuratorServiceTest {
 
         assertTrue(liveRun.syncResult().applied());
         assertTrue(Files.isRegularFile(stateFile));
-        assertTrue(Files.isRegularFile(stagingDirectory.resolve("manifest.json")));
+        Manifest manifest = new ManifestReader().readAndValidate(stagingDirectory);
+        assertEquals(Manifest.CURRENT_SCHEMA_VERSION, manifest.schemaVersion());
+        assertEquals(Manifest.SINK_ID, manifest.sinkId());
+        assertFalse(manifest.dryRun());
+        assertEquals(CleanupPolicy.REPLACE_TRACKED, manifest.cleanupPolicy());
+        assertEquals(new ManifestWindow(LocalDate.of(2026, 12, 22), 14, 14), manifest.window());
+        assertTrue(manifest.batchId().startsWith(LocalStagingSink.ID + "-"));
+        assertEquals(1, manifest.items().size());
+        ManifestItem item = manifest.items().get(0);
+        assertEquals("asset-a", item.assetId());
+        assertEquals("asset-a.jpg", item.fileName());
+        assertEquals("batches/" + manifest.batchId() + "/asset-a.jpg", item.stagedFile());
+        assertEquals(Instant.parse("2025-12-22T10:00:00Z"), item.capturedAt());
+        assertEquals(LocalDate.of(2025, 12, 22), item.captureDate());
+        assertEquals(4000, item.width());
+        assertEquals(3000, item.height());
+        assertTrue(Files.isRegularFile(stagingDirectory.resolve(item.stagedFile())));
+
         CuratorState state = stateStore.load();
-        assertEquals(NOW, state.lastShownAt().get("asset-a"));
-        assertTrue(state.pendingUploads().isEmpty());
-        assertEquals(1, state.uploadedAssets().size());
-        UploadedAsset uploaded = state.uploadedAssets().get(0);
-        assertEquals("asset-a", uploaded.immichAssetId());
-        assertEquals(LocalStagingSink.ID, uploaded.sinkId());
-        assertEquals("asset-a", uploaded.sinkAssetId());
+        assertFalse(state.lastShownAt().containsKey("asset-a"));
+        assertTrue(state.uploadedAssets().isEmpty());
+        assertEquals(1, state.pendingUploads().size());
+        assertEquals("asset-a", state.pendingUploads().get(0).immichAssetId());
+        assertEquals(LocalStagingSink.ID, state.pendingUploads().get(0).sinkId());
+        assertEquals(manifest.batchId(), state.pendingUploads().get(0).batchId());
+        assertEquals(LocalDate.of(2026, 12, 22), state.lastSuccessfulRunDate());
+    }
+
+    @Test
+    void liveRunStagesOnlyDownloadableAssetsAndSkipsFailedDownloads() throws IOException {
+        Path stateFile = tempDir.resolve("data/state.json");
+        Path stagingDirectory = tempDir.resolve("staging");
+        JsonFileStateStore stateStore = new JsonFileStateStore(stateFile, objectMapper);
+        ImmichAssetSource source = sourceWithDownloads(Set.of("asset-b"), "asset-a", "asset-b");
+        LocalStagingSink sink = new LocalStagingSink(stagingDirectory, objectMapper, source);
+        SeasonalCuratorService service = serviceWithSource(stateStore, sink, CLOCK, source);
+
+        CuratorRunResult result = service.run(false);
+
+        assertTrue(result.syncResult().applied());
+        assertEquals(List.of("asset-b"), result.syncResult().assetIds());
+        Manifest manifest = new ManifestReader().readAndValidate(stagingDirectory);
+        assertEquals(
+                List.of("asset-b"),
+                manifest.items().stream().map(ManifestItem::assetId).toList());
+        CuratorState state = stateStore.load();
+        assertTrue(state.uploadedAssets().isEmpty());
+        assertEquals(1, state.pendingUploads().size());
+        assertEquals("asset-b", state.pendingUploads().get(0).immichAssetId());
+    }
+
+    @Test
+    void runFailsWithoutReplacingManifestWhenNoSelectedAssetCanBeDownloaded() throws IOException {
+        Path stateFile = tempDir.resolve("data/state.json");
+        Path stagingDirectory = tempDir.resolve("staging");
+        Files.createDirectories(stagingDirectory);
+        Path manifestFile = stagingDirectory.resolve("manifest.json");
+        Files.writeString(manifestFile, "existing-manifest");
+        JsonFileStateStore stateStore = new JsonFileStateStore(stateFile, objectMapper);
+        ImmichAssetSource source = sourceWithDownloads(Set.of(), "asset-a");
+        LocalStagingSink sink = new LocalStagingSink(stagingDirectory, objectMapper, source);
+        SeasonalCuratorService service = serviceWithSource(stateStore, sink, CLOCK, source);
+
+        assertThrows(IllegalStateException.class, () -> service.run(false));
+
+        assertEquals("existing-manifest", Files.readString(manifestFile));
+        assertTrue(stateStore.load().uploadedAssets().isEmpty());
     }
 
     @Test
@@ -95,8 +161,10 @@ class SeasonalCuratorServiceTest {
         Path stateFile = tempDir.resolve("data/state.json");
         Path stagingDirectory = tempDir.resolve("staging");
         JsonFileStateStore stateStore = new JsonFileStateStore(stateFile, objectMapper);
-        BlockingSink sink = new BlockingSink(new LocalStagingSink(stagingDirectory, objectMapper));
-        SeasonalCuratorService service = service(stateStore, sink, CLOCK, "asset-a");
+        ImmichAssetSource source = sourceWithDownloads(Set.of("asset-a"), "asset-a");
+        BlockingSink sink = new BlockingSink(
+                new LocalStagingSink(stagingDirectory, objectMapper, source));
+        SeasonalCuratorService service = serviceWithSource(stateStore, sink, CLOCK, source);
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
             Future<CuratorRunResult> firstRun = executor.submit(() -> service.run(false));
@@ -109,8 +177,10 @@ class SeasonalCuratorServiceTest {
 
             sink.release.countDown();
             assertTrue(firstRun.get(5, TimeUnit.SECONDS).syncResult().applied());
-            assertEquals(
-                    "asset-a", stateStore.load().uploadedAssets().get(0).sinkAssetId());
+            CuratorState state = stateStore.load();
+            assertEquals(1, state.pendingUploads().size());
+            assertTrue(state.uploadedAssets().isEmpty());
+            assertEquals(LocalDate.of(2026, 12, 22), state.lastSuccessfulRunDate());
         } finally {
             sink.release.countDown();
             executor.shutdownNow();
@@ -402,6 +472,63 @@ class SeasonalCuratorServiceTest {
                 localDateTime);
     }
 
+    private static ImmichAssetSource sourceWithDownloads(
+            Set<String> downloadableIds, String... assetIds) {
+        List<ImmichAsset> assetList = assetsFor(assetIds);
+        return new ImmichAssetSource() {
+            @Override
+            public List<ImmichAsset> fetchAssets() {
+                return assetList;
+            }
+
+            @Override
+            public Optional<byte[]> downloadOriginal(String assetId) {
+                if (!downloadableIds.contains(assetId)) {
+                    return Optional.empty();
+                }
+                return Optional.of(("image-" + assetId).getBytes(StandardCharsets.UTF_8));
+            }
+        };
+    }
+
+    private static List<ImmichAsset> assetsFor(String... assetIds) {
+        List<ImmichAsset> assets = new ArrayList<>();
+        for (int index = 0; index < assetIds.length; index++) {
+            String id = assetIds[index];
+            assets.add(new ImmichAsset(
+                    id,
+                    "IMAGE",
+                    id + ".jpg",
+                    Instant.parse("2025-12-22T10:00:00Z").plusSeconds(index * 3600L),
+                    false,
+                    false,
+                    false,
+                    4000,
+                    3000));
+        }
+        return List.copyOf(assets);
+    }
+
+    private SeasonalCuratorService serviceWithSource(
+            CuratorStateStore stateStore,
+            FrameSink sink,
+            Clock clock,
+            ImmichAssetSource source) {
+        return new SeasonalCuratorService(
+                source,
+                SCORER,
+                new SeriesDeduplicator(10, 1, ZoneOffset.UTC),
+                new CooldownFilter(30),
+                stateStore,
+                sink,
+                10,
+                ZoneOffset.UTC,
+                3,
+                10,
+                14,
+                clock);
+    }
+
     private SeasonalCuratorService serviceWithAssets(
             CuratorStateStore stateStore,
             FrameSink sink,
@@ -437,23 +564,7 @@ class SeasonalCuratorServiceTest {
             int cooldownDays,
             ZoneId zone,
             String... assetIds) {
-        ImmichAssetSource source = () -> {
-            List<ImmichAsset> assets = new ArrayList<>();
-            for (int index = 0; index < assetIds.length; index++) {
-                String id = assetIds[index];
-                assets.add(new ImmichAsset(
-                        id,
-                        "IMAGE",
-                        id + ".jpg",
-                        Instant.parse("2025-12-22T10:00:00Z").plusSeconds(index * 3600L),
-                        false,
-                        false,
-                        false,
-                        4000,
-                        3000));
-            }
-            return List.copyOf(assets);
-        };
+        ImmichAssetSource source = () -> assetsFor(assetIds);
         return new SeasonalCuratorService(
                 source,
                 SCORER,
@@ -479,6 +590,11 @@ class SeasonalCuratorServiceTest {
         @Override
         public String id() {
             return delegate.id();
+        }
+
+        @Override
+        public boolean confirmsUploads() {
+            return delegate.confirmsUploads();
         }
 
         @Override

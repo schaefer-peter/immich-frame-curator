@@ -20,11 +20,17 @@ public final class AtomicFiles {
         Objects.requireNonNull(target, "target");
         Objects.requireNonNull(value, "value");
         Objects.requireNonNull(objectMapper, "objectMapper");
+        byte[] content = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(value);
+        writeBytes(target, content);
+    }
+
+    public static void writeBytes(Path target, byte[] content) throws IOException {
+        Objects.requireNonNull(target, "target");
+        Objects.requireNonNull(content, "content");
         Path normalized = target.toAbsolutePath().normalize();
         Path parent = normalized.getParent();
         Path directory = parent != null ? parent : Path.of(".").toAbsolutePath().normalize();
         Files.createDirectories(directory);
-        byte[] content = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(value);
         Path temporary = Files.createTempFile(directory, "." + normalized.getFileName() + "-", ".tmp");
         try {
             try (FileChannel channel = FileChannel.open(
