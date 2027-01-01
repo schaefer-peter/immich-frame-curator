@@ -1,0 +1,89 @@
+name: immich-frame-curator
+
+# One-shot services for NAS scheduled runs. They do not run as daemons:
+# use `docker compose run --rm sidecar` / `docker compose run --rm curator`,
+# or let scripts/run-curation.sh orchestrate both.
+#
+# Secrets and site-specific values come from the environment or a local .env
+# file next to this compose file (chmod 600, never commit it). Required values
+# use Compose's `${VAR:?message}` form so a missing value fails loudly instead
+# of falling back silently.
+
+services:
+  curator:
+    image: ghcr.io/schaefer-peter/immich-frame-curator:latest
+    build:
+      context: .
+      dockerfile: curator/Containerfile.jvm
+    platform: linux/amd64
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      CURATOR_STAGING_DIR: /staging
+      CURATOR_STATE_FILE: /state/curator/state.json
+      CURATOR_SIDECAR_RESULTS_DIR: /state/results
+      CURATOR_STAGING_RETENTION: "${CURATOR_STAGING_RETENTION:-1}"
+      CURATOR_DRY_RUN: "${CURATOR_DRY_RUN:-false}"
+      CURATOR_TIMEZONE: "${CURATOR_TIMEZONE:-UTC}"
+      CURATOR_COOLDOWN_DAYS: "${CURATOR_COOLDOWN_DAYS:-30}"
+      CURATOR_DEDUP_WINDOW_MINUTES: "${CURATOR_DEDUP_WINDOW_MINUTES:-10}"
+      CURATOR_MAX_PER_SERIES: "${CURATOR_MAX_PER_SERIES:-1}"
+      CURATOR_WINDOW_DAYS: "${CURATOR_WINDOW_DAYS:-14}"
+      CURATOR_BATCH_SIZE: "${CURATOR_BATCH_SIZE:-30}"
+      CURATOR_MAX_PER_DAY: "${CURATOR_MAX_PER_DAY:-3}"
+      CURATOR_MAX_PER_YEAR: "${CURATOR_MAX_PER_YEAR:-10}"
+      CURATOR_INCLUDE_FAVORITES_ONLY: "${CURATOR_INCLUDE_FAVORITES_ONLY:-false}"
+      CURATOR_EXCLUDE_VIDEOS: "${CURATOR_EXCLUDE_VIDEOS:-true}"
+      CURATOR_EXCLUDE_SCREENSHOTS: "${CURATOR_EXCLUDE_SCREENSHOTS:-true}"
+      CURATOR_EXCLUDED_EXTENSIONS: "${CURATOR_EXCLUDED_EXTENSIONS:-nef,cr2,cr3,arw,dng,rw2,orf,raf,pef,srw,3fr,ari,cap,cin,crw,dcr,erf,fff,iiq,k25,kdc,mrw,nrw,ori,raw,rwl,sr2,srf,x3f,heic,heif,hif,webp,avif,jxl,jp2,psd,svg}"
+      CURATOR_MIN_WIDTH: "${CURATOR_MIN_WIDTH:-800}"
+      CURATOR_MIN_HEIGHT: "${CURATOR_MIN_HEIGHT:-600}"
+      CURATOR_PREFERRED_WIDTH: "${CURATOR_PREFERRED_WIDTH:-1600}"
+      CURATOR_PREFERRED_HEIGHT: "${CURATOR_PREFERRED_HEIGHT:-1200}"
+      CURATOR_CLEANUP_POLICY: "${CURATOR_CLEANUP_POLICY:-replace-tracked}"
+      IMMICH_BASE_URL: "${IMMICH_BASE_URL:?Set IMMICH_BASE_URL to the Immich server URL reachable from the container}"
+      IMMICH_API_KEY: "${IMMICH_API_KEY:?Set IMMICH_API_KEY to a read-only Immich API key}"
+      IMMICH_SEARCH_MAX_PAGES: "${IMMICH_SEARCH_MAX_PAGES:-100}"
+      IMMICH_DOWNLOAD_MAX_ATTEMPTS: "${IMMICH_DOWNLOAD_MAX_ATTEMPTS:-3}"
+      IMMICH_DOWNLOAD_RETRY_DELAY_MS: "${IMMICH_DOWNLOAD_RETRY_DELAY_MS:-500}"
+    volumes:
+      - "${STAGING_HOST_DIR:-./data/staging}:/staging"
+      - "${STATE_HOST_DIR:-./data/state}:/state"
+
+  sidecar:
+    image: ghcr.io/schaefer-peter/aura-sync-sidecar:latest
+    build:
+      context: .
+      dockerfile: aura-sync-sidecar/Containerfile.jvm
+    platform: linux/amd64
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      SIDECAR_STAGING_DIR: /staging
+      SIDECAR_STATE_DIR: /state
+      SIDECAR_EXPORT_DIR: /export
+      SIDECAR_ADAPTER: "${SIDECAR_ADAPTER:?Set SIDECAR_ADAPTER explicitly to aura-api, manual-export, or dry-run}"
+      SIDECAR_UPLOAD_DELAY_BETWEEN_ASSETS_MS: "${SIDECAR_UPLOAD_DELAY_BETWEEN_ASSETS_MS:-2000}"
+      SIDECAR_UPLOAD_MAX_ATTEMPTS: "${SIDECAR_UPLOAD_MAX_ATTEMPTS:-3}"
+      SIDECAR_UPLOAD_RETRY_BACKOFF_MS: "${SIDECAR_UPLOAD_RETRY_BACKOFF_MS:-2000,4000}"
+      SIDECAR_CLEANUP_MIN_SUCCESS_RATIO: "${SIDECAR_CLEANUP_MIN_SUCCESS_RATIO:-1.0}"
+      SIDECAR_PRESENTATION_LANDSCAPE: "${SIDECAR_PRESENTATION_LANDSCAPE:-crop}"
+      SIDECAR_PRESENTATION_PORTRAIT: "${SIDECAR_PRESENTATION_PORTRAIT:-fit}"
+      AURA_API_BASE_URL: "${AURA_API_BASE_URL:-https://api.pushd.com/v5}"
+      AURA_USER_ID: "${AURA_USER_ID:-}"
+      AURA_AUTH_TOKEN: "${AURA_AUTH_TOKEN:-}"
+      AURA_FRAME_ID: "${AURA_FRAME_ID:-}"
+      AURA_FRAME_ALLOWLIST: "${AURA_FRAME_ALLOWLIST:-}"
+      AURA_TOKEN_CACHE_FILE: "${AURA_TOKEN_CACHE_FILE:-}"
+      AURA_COGNITO_REGION: "${AURA_COGNITO_REGION:-us-east-1}"
+      AURA_COGNITO_IDENTITY_POOL_ID: "${AURA_COGNITO_IDENTITY_POOL_ID:-us-east-1:b92826c0-8274-43db-abff-136977c13598}"
+      AURA_S3_BUCKET: "${AURA_S3_BUCKET:-images.senseapp.co}"
+      AURA_LOGIN_ENABLED: "${AURA_LOGIN_ENABLED:-false}"
+      AURA_EMAIL: "${AURA_EMAIL:-}"
+      AURA_PASSWORD: "${AURA_PASSWORD:-}"
+    volumes:
+      - "${STAGING_HOST_DIR:-./data/staging}:/staging:ro"
+      - "${STATE_HOST_DIR:-./data/state}:/state"
+      - "${EXPORT_HOST_DIR:-./data/export}:/export"

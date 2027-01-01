@@ -70,33 +70,59 @@ jobs:
 
   container-check:
     needs: [test, checkstyle, spotbugs]
-    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Check out
         uses: actions/checkout@v7
 
-      - name: Check for Containerfile.jvm
-        id: containerfile
-        run: |
-          if [ -f Containerfile.jvm ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "Containerfile.jvm does not exist yet; skipping container image build." >> "$GITHUB_STEP_SUMMARY"
-          fi
-
       - name: Set up Docker Buildx
-        if: steps.containerfile.outputs.exists == 'true'
         uses: docker/setup-buildx-action@v4
 
-      - name: Build container image
-        if: steps.containerfile.outputs.exists == 'true'
+      - name: Build curator container image
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: ./Containerfile.jvm
+          file: ./curator/Containerfile.jvm
+          platforms: linux/amd64
           push: false
           load: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=curator
+          cache-to: type=gha,mode=max,scope=curator
+
+      - name: Build sidecar container image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./aura-sync-sidecar/Containerfile.jvm
+          platforms: linux/amd64
+          push: false
+          load: false
+          cache-from: type=gha,scope=sidecar
+          cache-to: type=gha,mode=max,scope=sidecar
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Check shell scripts
+        run: bash -n scripts/run-curation.sh scripts/test-run-curation.sh scripts/verify-e2e.sh scripts/resolve-source-revision.sh scripts/test-resolve-source-revision.sh
+
+      - name: Run cron wrapper tests
+        run: bash scripts/test-run-curation.sh
+
+      - name: Test source revision resolution
+        run: bash scripts/test-resolve-source-revision.sh
+
+      - name: Run sidecar end-to-end verification
+        run: bash scripts/verify-e2e.sh
