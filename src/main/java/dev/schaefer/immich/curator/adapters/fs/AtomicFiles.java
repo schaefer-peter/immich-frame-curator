@@ -22,11 +22,10 @@ public final class AtomicFiles {
         Objects.requireNonNull(objectMapper, "objectMapper");
         Path normalized = target.toAbsolutePath().normalize();
         Path parent = normalized.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
-        }
+        Path directory = parent != null ? parent : Path.of(".").toAbsolutePath().normalize();
+        Files.createDirectories(directory);
         byte[] content = objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(value);
-        Path temporary = Files.createTempFile(parent, "." + normalized.getFileName() + "-", ".tmp");
+        Path temporary = Files.createTempFile(directory, "." + normalized.getFileName() + "-", ".tmp");
         try {
             try (FileChannel channel = FileChannel.open(
                     temporary, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {

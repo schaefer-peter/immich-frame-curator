@@ -236,7 +236,8 @@ public class JsonFileStateStore implements CuratorStateStore {
                     || isBlank(asset.sinkAssetId())
                     || isBlank(asset.batchId())
                     || asset.uploadedAt() == null) {
-                throw invalid("uploadedAssets entries must have immichAssetId, sinkId, sinkAssetId, batchId, and uploadedAt");
+                throw invalid("uploadedAssets entries must have immichAssetId, sinkId, sinkAssetId, "
+                        + "batchId, and uploadedAt");
             }
             if (!seen.add(asset.sinkId() + "\u0000" + asset.sinkAssetId())) {
                 throw invalid("duplicate uploadedAssets entry for sink " + asset.sinkId());

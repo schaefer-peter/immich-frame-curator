@@ -35,7 +35,9 @@ class SeasonalWindowFilterTest {
         assertEquals(List.of("jan-3", "dec-10", "jan-5"), matched.stream().map(ImmichAsset::id).toList());
 
         List<ScoredAsset> scored = filter.score(List.of(jan3, dec10, june), REFERENCE);
-        Set<String> scoredIds = scored.stream().map(scoredAsset -> scoredAsset.asset().id()).collect(Collectors.toSet());
+        Set<String> scoredIds = scored.stream()
+                .map(scoredAsset -> scoredAsset.asset().id())
+                .collect(Collectors.toSet());
         assertEquals(Set.of("jan-3", "dec-10"), scoredIds);
     }
 
@@ -186,6 +188,24 @@ class SeasonalWindowFilterTest {
                 14, false, true, null, null, true, List.of(" .NEF ", "CR2"));
         assertFalse(custom.matches(raw, TARGET_DATE));
         assertTrue(custom.matches(jpeg, TARGET_DATE));
+    }
+
+    @Test
+    void appliesMinimumResolutionPortraitAwareAndAllowsUnknownDimensions() {
+        SeasonalWindowFilter filter = new SeasonalWindowFilter(14, false, true, 800, 600);
+        ImmichAsset landscape = new ImmichAsset(
+                "landscape", "IMAGE", "landscape.jpg", SEASON_INSTANT, false, false, false, 1600, 1200);
+        ImmichAsset portrait = new ImmichAsset(
+                "portrait", "IMAGE", "portrait.jpg", SEASON_INSTANT, false, false, false, 1200, 1600);
+        ImmichAsset tooSmall = new ImmichAsset(
+                "small", "IMAGE", "small.jpg", SEASON_INSTANT, false, false, false, 640, 480);
+        ImmichAsset unknown = new ImmichAsset(
+                "unknown", "IMAGE", "unknown.jpg", SEASON_INSTANT, false, false, false, 0, 0);
+
+        assertTrue(filter.matches(landscape, TARGET_DATE));
+        assertTrue(filter.matches(portrait, TARGET_DATE));
+        assertFalse(filter.matches(tooSmall, TARGET_DATE));
+        assertTrue(filter.matches(unknown, TARGET_DATE));
     }
 
     private static ImmichAsset assetWithFileName(String id, String fileName) {

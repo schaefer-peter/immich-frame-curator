@@ -143,10 +143,7 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
         if (isExcludedExtension(asset.fileName())) {
             return false;
         }
-        if (minWidth != null && (asset.width() == null || asset.width() < minWidth)) {
-            return false;
-        }
-        if (minHeight != null && (asset.height() == null || asset.height() < minHeight)) {
+        if (!meetsMinimumResolution(asset)) {
             return false;
         }
         LocalDate takenOn = CaptureDates.resolve(asset, zone);
@@ -161,6 +158,7 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
         LocalDate targetDate = LocalDate.ofInstant(now, zone);
         int screenshotsSkipped = 0;
         int excludedExtensionsSkipped = 0;
+        int lowResolutionSkipped = 0;
         List<ScoredAsset> scored = new ArrayList<>();
         for (ImmichAsset asset : candidates) {
             if (excludeScreenshots && isScreenshot(asset.fileName())) {
@@ -169,6 +167,10 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
             }
             if (isExcludedExtension(asset.fileName())) {
                 excludedExtensionsSkipped++;
+                continue;
+            }
+            if (!meetsMinimumResolution(asset)) {
+                lowResolutionSkipped++;
                 continue;
             }
             if (matches(asset, targetDate)) {
@@ -180,6 +182,9 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
                     "Skipped %d screenshot asset(s) and %d excluded-extension asset(s)",
                     screenshotsSkipped,
                     excludedExtensionsSkipped);
+        }
+        if (lowResolutionSkipped > 0) {
+            LOG.infof("Skipped %d low-resolution asset(s)", lowResolutionSkipped);
         }
         return scored.stream()
                 .sorted(Comparator.comparingDouble(ScoredAsset::score)
@@ -206,6 +211,21 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
         int secondIndex = seasonDayIndex(second);
         int difference = Math.abs(firstIndex - secondIndex);
         return Math.min(difference, DAYS_IN_YEAR - difference);
+    }
+
+    private boolean meetsMinimumResolution(ImmichAsset asset) {
+        if (minWidth == null || minHeight == null) {
+            return true;
+        }
+        Integer width = asset.width();
+        Integer height = asset.height();
+        if (width == null || height == null || width <= 0 || height <= 0) {
+            return true;
+        }
+        int shorterSide = Math.min(width, height);
+        int longerSide = Math.max(width, height);
+        return shorterSide >= Math.min(minWidth, minHeight)
+                && longerSide >= Math.max(minWidth, minHeight);
     }
 
     private static boolean isScreenshot(String fileName) {

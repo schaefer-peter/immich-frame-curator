@@ -54,7 +54,15 @@ public interface CuratorConfig {
     @WithDefault("nef,cr2,cr3,arw,dng,rw2,orf,raf,pef,srw")
     List<String> excludedExtensions();
 
+    @WithDefault("800")
     Optional<Integer> minWidth();
 
+    @WithDefault("600")
     Optional<Integer> minHeight();
+
+    @WithDefault("1600")
+    int preferredWidth();
+
+    @WithDefault("1200")
+    int preferredHeight();
 }
