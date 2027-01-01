@@ -5,6 +5,7 @@
 - **Automation note:** The automated environment that authored this runbook has no live Aura credentials, no real Aspen frame, and no access to the operator's network. The runbook's API details were expectations collected from the community Python uploader references; they were confirmed or corrected by a human operator against the real frame. See the results file for observed behavior.
 - **Blocks:** the Java Aura API adapter ticket. The results file now records the validated behavior and deviations for the adapter.
 - **Results file:** [`docs/spikes/aura-spike-results.md`](aura-spike-results.md) — completed observations and deviations from the real Aspen.
+- **Follow-up verification (pending):** [`docs/spikes/aura-error-token-verification.md`](aura-error-token-verification.md) — manual plan/checklist for ticket #41 (401/475/429 and token renewal); **not yet executed**.
 
 ## 1. Purpose and scope
 
