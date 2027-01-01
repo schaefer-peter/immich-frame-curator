@@ -30,8 +30,9 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
     private static final double FAVORITE_BOOST = 0.05;
     private static final List<String> SCREENSHOT_MARKERS =
             List.of("screenshot", "screen_shot", "screen shot", "bildschirmfoto");
-    private static final List<String> DEFAULT_EXCLUDED_EXTENSIONS =
-            List.of("nef", "cr2", "cr3", "arw", "dng", "rw2", "orf", "raf", "pef", "srw");
+    private static final List<String> DEFAULT_EXCLUDED_EXTENSIONS = List.of(
+            "nef", "cr2", "cr3", "arw", "dng", "rw2", "orf", "raf", "pef", "srw",
+            "heic", "heif", "webp", "avif", "jxl");
 
     private final int windowDays;
     private final boolean includeFavoritesOnly;

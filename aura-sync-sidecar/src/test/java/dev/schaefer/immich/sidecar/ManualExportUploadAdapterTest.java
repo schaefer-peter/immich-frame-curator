@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import dev.schaefer.immich.manifest.CleanupPolicy;
 import dev.schaefer.immich.manifest.ItemStatus;
@@ -22,6 +23,7 @@ import dev.schaefer.immich.sidecar.ports.UploadRequest;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
@@ -86,6 +88,31 @@ class ManualExportUploadAdapterTest {
         assertTrue(cleanup.removedSinkAssetIds().isEmpty());
         assertTrue(cleanup.failedSinkAssetIds().isEmpty());
         assertNull(cleanup.error());
+    }
+
+    @Test
+    void writesExportedImagesAndResultFileWithOperatorReadablePermissions() throws IOException {
+        assumeTrue(Files.getFileStore(tempDir).supportsFileAttributeView("posix"));
+        Path exportDir = tempDir.resolve("export");
+        ManualExportUploadAdapter adapter = new ManualExportUploadAdapter(exportDir);
+        PreparedImage image = new PreparedImage(
+                TestImages.jpeg(TestImages.gradient(8, 8), 0.9f), "image/jpeg", 8, 8);
+
+        UploadOutcome outcome = adapter.upload(request("batch-1", "asset-a", "local-a", "a.jpg", image));
+
+        assertEquals(ItemStatus.UPLOADED, outcome.status());
+        Path batchDir = exportDir.resolve("batch-1");
+        assertEquals(
+                "rw-r--r--",
+                PosixFilePermissions.toString(Files.getPosixFilePermissions(batchDir.resolve("result.json"))));
+        try (var files = Files.list(batchDir)) {
+            List<Path> jpegs = files.filter(path -> path.getFileName().toString().endsWith(".jpg"))
+                    .toList();
+            assertEquals(1, jpegs.size());
+            assertEquals(
+                    "rw-r--r--",
+                    PosixFilePermissions.toString(Files.getPosixFilePermissions(jpegs.get(0))));
+        }
     }
 
     @Test

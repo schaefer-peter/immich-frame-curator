@@ -160,7 +160,8 @@ public final class AuraApiUploadAdapter implements UploadPort {
             return CleanupOutcome.failure(
                     "Unsupported sinkId for Aura cleanup: " + request.sinkId(),
                     Set.of(),
-                    sinkAssetIds);
+                    sinkAssetIds,
+                    false);
         }
         try {
             Session session = resolveSession();
@@ -168,19 +169,27 @@ public final class AuraApiUploadAdapter implements UploadPort {
             Set<String> removed = new LinkedHashSet<>();
             Set<String> failed = new LinkedHashSet<>();
             String firstError = null;
+            boolean retryable = false;
             for (int index = 0; index < targets.size(); index++) {
                 CleanupAsset target = targets.get(index);
                 try {
                     removeAsset(session, target);
                     removed.add(target.sinkAssetId());
                 } catch (RuntimeException failure) {
+                    String message = sanitize(ErrorMessages.message(failure));
+                    failed.add(target.sinkAssetId());
                     if (firstError == null) {
-                        firstError = sanitize(ErrorMessages.message(failure));
+                        firstError = message;
                     }
-                    for (CleanupAsset remaining : targets.subList(index, targets.size())) {
-                        failed.add(remaining.sinkAssetId());
+                    if (isCleanupAbortFailure(failure)) {
+                        for (CleanupAsset remaining :
+                                targets.subList(index + 1, targets.size())) {
+                            failed.add(remaining.sinkAssetId());
+                        }
+                        retryable = failure instanceof AuraApiException apiFailure
+                                && apiFailure.retryable();
+                        break;
                     }
-                    break;
                 }
             }
             if (failed.isEmpty()) {
@@ -189,13 +198,28 @@ public final class AuraApiUploadAdapter implements UploadPort {
             return CleanupOutcome.failure(
                     firstError == null ? "Aura remove_asset failed" : firstError,
                     removed,
-                    failed);
+                    failed,
+                    retryable);
         } catch (RuntimeException failure) {
+            boolean retryable = failure instanceof AuraApiException apiFailure && apiFailure.retryable();
             return CleanupOutcome.failure(
                     sanitize(ErrorMessages.message(failure)),
                     Set.of(),
-                    sinkAssetIds);
+                    sinkAssetIds,
+                    retryable);
         }
+    }
+
+    private static boolean isCleanupAbortFailure(RuntimeException failure) {
+        if (failure instanceof AuraApiException apiFailure && apiFailure.retryable()) {
+            return true;
+        }
+        String message = failure.getMessage();
+        if (message == null) {
+            return false;
+        }
+        return message.contains("HTTP 401")
+                || message.toLowerCase(Locale.ROOT).contains("authentication failed");
     }
 
     private void removeAsset(Session session, CleanupAsset target) {
@@ -306,7 +330,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
         cache.put("userId", session.userId());
         cache.put("authToken", session.authToken());
         try {
-            AtomicFiles.writeJson(config.tokenCacheFile(), cache, OBJECT_MAPPER);
+            AtomicFiles.writePrivateJson(config.tokenCacheFile(), cache, OBJECT_MAPPER);
         } catch (IOException failure) {
             throw new AuraApiException(
                     "Failed to write Aura token cache file: " + config.tokenCacheFile().getFileName());

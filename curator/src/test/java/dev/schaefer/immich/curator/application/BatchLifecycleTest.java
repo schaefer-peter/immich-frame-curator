@@ -402,6 +402,96 @@ class BatchLifecycleTest {
     }
 
     @Test
+    void sameDayDiscardAllowsNewBatchImmediately() throws IOException {
+        Fixture fixture = fixture("asset-a");
+        CuratorRunResult first = fixture.service(DAY1, 1).run(false);
+        assertTrue(first.syncResult().applied());
+        String batchId = manifestBatchId(fixture.stagingDir);
+        writeResult(fixture.resultsDir, result(batchId, BatchStatus.PARTIAL, List.of()));
+
+        CuratorRunResult discarded = fixture.service(DAY1, 1).run(false, false, true);
+
+        assertFalse(discarded.skippedDueToOpenBatch());
+        assertFalse(discarded.alreadyRanToday());
+        assertTrue(discarded.syncResult().applied());
+        String newBatchId = manifestBatchId(fixture.stagingDir);
+        assertNotEquals(batchId, newBatchId);
+        assertEquals(BatchStatus.DISCARDED, fixture.findResult(batchId).orElseThrow().status());
+        assertTrue(fixture.stateStore.load().discardedBatchIds().contains(batchId));
+    }
+
+    @Test
+    void dryRunResultIsTreatedAsOpenAndNotReconciled() throws IOException {
+        Fixture fixture = fixture("asset-a");
+        fixture.service(DAY1, 1).run(false);
+        String batchId = manifestBatchId(fixture.stagingDir);
+        writeResult(
+                fixture.resultsDir,
+                new BatchResult(
+                        BatchResult.CURRENT_SCHEMA_VERSION,
+                        batchId,
+                        BatchStatus.SUCCESS,
+                        DAY1,
+                        DAY1,
+                        List.of(new BatchResultItem(
+                                "asset-a",
+                                "local-a",
+                                "aura-a",
+                                ItemStatus.UPLOADED,
+                                1,
+                                null,
+                                DAY1,
+                                UPLOADED_AT)),
+                        CleanupStatus.SKIPPED,
+                        null,
+                        true));
+        CuratorState before = fixture.stateStore.load();
+
+        CuratorRunResult blocked = fixture.service(DAY2, 1).run(false);
+
+        assertTrue(blocked.skippedDueToOpenBatch());
+        assertEquals(batchId, blocked.openBatchId());
+        CuratorState after = fixture.stateStore.load();
+        assertTrue(after.uploadedAssets().isEmpty());
+        assertFalse(after.lastShownAt().containsKey("asset-a"));
+        assertTrue(after.pendingUploads().size() == before.pendingUploads().size());
+    }
+
+    @Test
+    void dryRunSuccessDoesNotCountForSuccessfulStagingRetention() throws IOException {
+        Fixture fixture = fixture("asset-a");
+        fixture.service(DAY1, 1).run(false);
+        String currentBatchId = manifestBatchId(fixture.stagingDir);
+        writeResult(fixture.resultsDir, result(currentBatchId, BatchStatus.SUCCESS, List.of()));
+        Path batches = fixture.stagingDir.resolve("batches");
+        createBatchDirectory(batches, "old-real");
+        createBatchDirectory(batches, "old-dry");
+        writeResult(
+                fixture.resultsDir,
+                result("old-real", BatchStatus.SUCCESS, List.of(), DAY1.minusSeconds(7200)));
+        writeResult(
+                fixture.resultsDir,
+                new BatchResult(
+                        BatchResult.CURRENT_SCHEMA_VERSION,
+                        "old-dry",
+                        BatchStatus.SUCCESS,
+                        DAY1.minusSeconds(1800),
+                        DAY1.minusSeconds(3600),
+                        List.of(),
+                        CleanupStatus.SKIPPED,
+                        null,
+                        true));
+
+        CuratorRunResult result = fixture.service(DAY1, 2).run(false);
+
+        assertTrue(result.alreadyRanToday());
+        // Current batch plus the newest real successful batch are retained; dry-run is ignored.
+        assertTrue(Files.isDirectory(batches.resolve(currentBatchId)));
+        assertTrue(Files.isDirectory(batches.resolve("old-real")));
+        assertFalse(Files.exists(batches.resolve("old-dry")));
+    }
+
+    @Test
     void dryRunDoesNotReconcilePruneDiscardOrWriteState() throws IOException {
         Fixture fixture = fixture("asset-a");
         fixture.service(DAY1, 1).run(false);

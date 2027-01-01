@@ -23,6 +23,20 @@ public class ManifestReader {
         this(new ObjectMapper());
     }
 
+    public String readBatchId(Path stagingDir) {
+        if (stagingDir == null) {
+            throw new IllegalArgumentException("stagingDir must not be null");
+        }
+        Path base = stagingDir.toAbsolutePath().normalize();
+        Path manifestFile = ManifestFiles.manifestFile(base);
+        if (!Files.isRegularFile(manifestFile)) {
+            throw new IllegalArgumentException("Manifest file does not exist: " + manifestFile);
+        }
+        return ManifestFiles.readBatchId(base, objectMapper)
+                .orElseThrow(() -> new IllegalArgumentException(
+                        "Manifest batchId is required: " + manifestFile));
+    }
+
     public Manifest readAndValidate(Path stagingDir) {
         if (stagingDir == null) {
             throw new IllegalArgumentException("stagingDir must not be null");

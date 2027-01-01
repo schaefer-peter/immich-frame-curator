@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import javax.crypto.Mac;
+import dev.schaefer.immich.sidecar.config.SecretRedactor;
 import javax.crypto.spec.SecretKeySpec;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -112,7 +113,7 @@ public final class DefaultAuraS3Uploader implements AuraS3Uploader {
             }
             return OBJECT_MAPPER.readTree(responseBody);
         } catch (IOException failure) {
-            throw AuraApiException.retryable(operation + " transport failed");
+            throw AuraApiException.retryable(transportFailureMessage(operation, failure, SecretRedactor.of()));
         } catch (InterruptedException failure) {
             Thread.currentThread().interrupt();
             throw new AuraApiException(operation + " was interrupted");
@@ -128,8 +129,10 @@ public final class DefaultAuraS3Uploader implements AuraS3Uploader {
         byte[] payload = request.bytes();
         String amzDate = AMZ_DATE_FORMAT.format(clock.instant());
         String date = DATE_FORMAT.format(clock.instant());
-        String host = request.bucket() + ".s3." + request.region() + ".amazonaws.com";
+        String host = "s3." + request.region() + ".amazonaws.com";
+        String encodedBucket = percentEncode(request.bucket());
         String encodedKey = percentEncode(request.key());
+        String canonicalUri = "/" + encodedBucket + "/" + encodedKey;
         String payloadHash = sha256Hex(payload);
         String scope = date + "/" + request.region() + "/s3/aws4_request";
 
@@ -142,7 +145,7 @@ public final class DefaultAuraS3Uploader implements AuraS3Uploader {
         String signedHeaders = String.join(";", canonicalHeaders.keySet());
         StringBuilder canonicalRequest = new StringBuilder();
         canonicalRequest.append("PUT\n");
-        canonicalRequest.append("/").append(encodedKey).append("\n");
+        canonicalRequest.append(canonicalUri).append("\n");
         canonicalRequest.append("\n");
         for (Map.Entry<String, String> header : canonicalHeaders.entrySet()) {
             canonicalRequest.append(header.getKey())
@@ -165,7 +168,7 @@ public final class DefaultAuraS3Uploader implements AuraS3Uploader {
                 + ", SignedHeaders=" + signedHeaders
                 + ", Signature=" + signature;
 
-        URI uri = URI.create("https://" + host + "/" + encodedKey);
+        URI uri = URI.create("https://" + host + canonicalUri);
         HttpRequest httpRequest = HttpRequest.newBuilder(uri)
                 .timeout(REQUEST_TIMEOUT)
                 .header("content-type", request.contentType())
@@ -186,11 +189,24 @@ public final class DefaultAuraS3Uploader implements AuraS3Uploader {
             String etag = response.headers().firstValue("etag").orElse(null);
             return new AuraS3UploadResult(request.key(), etag);
         } catch (IOException failure) {
-            throw AuraApiException.retryable("S3 PutObject transport failed");
+            SecretRedactor redactor = SecretRedactor.of(
+                    credentials.accessKey(), credentials.secretKey(), credentials.sessionToken());
+            throw AuraApiException.retryable(
+                    transportFailureMessage("S3 PutObject", failure, redactor));
         } catch (InterruptedException failure) {
             Thread.currentThread().interrupt();
             throw new AuraApiException("S3 PutObject was interrupted");
         }
+    }
+
+    private static String transportFailureMessage(
+            String operation, IOException failure, SecretRedactor redactor) {
+        String detail = failure.getMessage();
+        redactor = redactor == null ? SecretRedactor.of() : redactor;
+        String suffix = detail == null || detail.isBlank()
+                ? failure.getClass().getName()
+                : failure.getClass().getName() + ": " + redactor.redact(detail);
+        return operation + " transport failed: " + suffix;
     }
 
     private static byte[] signingKey(String secretKey, String date, String region) {

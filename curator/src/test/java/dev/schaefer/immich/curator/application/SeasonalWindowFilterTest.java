@@ -119,6 +119,25 @@ class SeasonalWindowFilterTest {
     }
 
     @Test
+    void excludesUndecodableOriginalFormatsByDefault() {
+        SeasonalWindowFilter filter = new SeasonalWindowFilter(14, false, true, null, null);
+        List<ImmichAsset> assets = List.of(
+                assetWithFileName("heic", "IMG_0001.HEIC"),
+                assetWithFileName("heif", "IMG_0002.heif"),
+                assetWithFileName("webp", "IMG_0003.webp"),
+                assetWithFileName("avif", "IMG_0004.avif"),
+                assetWithFileName("jxl", "IMG_0005.jxl"),
+                assetWithFileName("jpg", "IMG_0006.jpg"),
+                assetWithFileName("png", "IMG_0007.png"));
+
+        List<ImmichAsset> filtered = filter.filter(assets, TARGET_DATE);
+
+        assertEquals(
+                List.of("jpg", "png"),
+                filtered.stream().map(ImmichAsset::id).toList());
+    }
+
+    @Test
     void excludesArchivedTrashedAndVideosWhenConfigured() {
         SeasonalWindowFilter filter = new SeasonalWindowFilter(14, false, true, null, null);
         ImmichAsset valid = asset("valid", "IMAGE", SEASON_INSTANT, false, false, false);

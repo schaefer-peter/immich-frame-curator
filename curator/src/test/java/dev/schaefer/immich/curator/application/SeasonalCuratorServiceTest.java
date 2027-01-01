@@ -139,6 +139,59 @@ class SeasonalCuratorServiceTest {
     }
 
     @Test
+    void liveRunSkipsSelectedAssetWithUnknownDimensionsAndRemovesItsPendingUpload() throws IOException {
+        Path stateFile = tempDir.resolve("data/state.json");
+        Path stagingDirectory = tempDir.resolve("staging");
+        JsonFileStateStore stateStore = new JsonFileStateStore(stateFile, objectMapper);
+        ImmichAsset zeroWidth = new ImmichAsset(
+                "asset-zero",
+                "IMAGE",
+                "asset-zero.jpg",
+                Instant.parse("2025-12-22T10:00:00Z"),
+                false,
+                false,
+                false,
+                0,
+                3000);
+        ImmichAsset good = new ImmichAsset(
+                "asset-good",
+                "IMAGE",
+                "asset-good.jpg",
+                Instant.parse("2025-12-22T11:00:00Z"),
+                false,
+                false,
+                false,
+                4000,
+                3000);
+        ImmichAssetSource source = new ImmichAssetSource() {
+            @Override
+            public List<ImmichAsset> fetchAssets() {
+                return List.of(zeroWidth, good);
+            }
+
+            @Override
+            public Optional<byte[]> downloadOriginal(String assetId) {
+                return Optional.of(("image-" + assetId).getBytes(StandardCharsets.UTF_8));
+            }
+        };
+        LocalStagingSink sink = new LocalStagingSink(stagingDirectory, objectMapper, source);
+        SeasonalCuratorService service = serviceWithSource(stateStore, sink, CLOCK, source);
+
+        CuratorRunResult result = service.run(false);
+
+        assertTrue(result.syncResult().applied());
+        assertEquals(List.of("asset-good"), result.syncResult().assetIds());
+        Manifest manifest = new ManifestReader().readAndValidate(stagingDirectory);
+        assertEquals(
+                List.of("asset-good"),
+                manifest.items().stream().map(ManifestItem::assetId).toList());
+        CuratorState state = stateStore.load();
+        assertEquals(
+                List.of("asset-good"),
+                state.pendingUploads().stream().map(upload -> upload.immichAssetId()).toList());
+    }
+
+    @Test
     void runFailsWithoutReplacingManifestWhenNoSelectedAssetCanBeDownloaded() throws IOException {
         Path stateFile = tempDir.resolve("data/state.json");
         Path stagingDirectory = tempDir.resolve("staging");

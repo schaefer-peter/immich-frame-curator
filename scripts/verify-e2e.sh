@@ -79,6 +79,30 @@ assert_json_status_success() {
   fi
 }
 
+assert_json_contains() {
+  local path="$1" pattern="$2" label="$3"
+  if ! grep -Eq -- "$pattern" "$path" 2>/dev/null; then
+    fail "$label: expected pattern '$pattern' in $path"
+  else
+    pass "$label"
+  fi
+}
+
+assert_mode_644() {
+  local path="$1" label="$2"
+  if ! command -v stat >/dev/null 2>&1; then
+    pass "$label (stat unavailable; permission check skipped)"
+    return
+  fi
+  local mode
+  mode="$(stat -c '%a' "$path" 2>/dev/null || echo unknown)"
+  if [[ "$mode" != "644" ]]; then
+    fail "$label: expected mode 644, got $mode for $path"
+  else
+    pass "$label"
+  fi
+}
+
 create_fixture() {
   local base="$1" batch_id="$2"
   local staging="$base/staging"
@@ -145,29 +169,41 @@ if [[ ! -f "$SIDECAR_JAR" ]]; then
   exit 1
 fi
 
-# 1. dry-run adapter: exit 0 and writes per-batch result + sidecar state, no export.
+# 1. dry-run adapter: exit 0, writes marked per-batch result, no state/export;
+# a subsequent real adapter run on the same batch still proceeds.
 DRY_BASE="$TMP_ROOT/dry-run"
 create_fixture "$DRY_BASE" "e2e-dry-run-batch"
 run_sidecar "$TMP_ROOT/dry-run.log" "dry-run" "$DRY_BASE/staging" "$DRY_BASE/state" "$DRY_BASE/export"
 assert_rc 0 "dry-run"
-assert_file "$DRY_BASE/state/results/e2e-dry-run-batch.json" "dry-run wrote per-batch result"
-assert_json_status_success "$DRY_BASE/state/results/e2e-dry-run-batch.json" "dry-run result status success"
-assert_file "$DRY_BASE/state/sidecar/state.json" "dry-run wrote sidecar state"
+DRY_RESULT="$DRY_BASE/state/results/e2e-dry-run-batch.json"
+assert_file "$DRY_RESULT" "dry-run wrote per-batch result"
+assert_json_status_success "$DRY_RESULT" "dry-run result status success"
+assert_json_contains "$DRY_RESULT" '"dryRun"[[:space:]]*:[[:space:]]*true' "dry-run result is marked dryRun"
+assert_json_contains "$DRY_RESULT" '"cleanupStatus"[[:space:]]*:[[:space:]]*"skipped"' "dry-run cleanup is skipped"
+if [[ -e "$DRY_BASE/state/sidecar/state.json" ]]; then
+  fail "dry-run must not mutate sidecar state"
+else
+  pass "dry-run wrote no sidecar state"
+fi
 if [[ -e "$DRY_BASE/state/sidecar-state.json" || -e "$DRY_BASE/state/aura-token.json" ]]; then
   fail "sidecar state must live under /state/sidecar, not the /state root"
 else
   pass "dry-run wrote no sidecar state or token cache at /state root"
-fi
-if grep -Fq '"lastBatchId"' "$DRY_BASE/state/sidecar/state.json" && grep -Fq 'e2e-dry-run-batch' "$DRY_BASE/state/sidecar/state.json"; then
-  pass "dry-run state records batch id"
-else
-  fail "dry-run state does not record batch id"
 fi
 if [[ -d "$DRY_BASE/export" ]] && find "$DRY_BASE/export" -type f | grep -q .; then
   fail "dry-run adapter must not write export files"
 else
   pass "dry-run adapter wrote no export files"
 fi
+run_sidecar "$TMP_ROOT/dry-run-then-real.log" "manual-export" "$DRY_BASE/staging" "$DRY_BASE/state" "$DRY_BASE/export"
+assert_rc 0 "real adapter after dry-run"
+if find "$DRY_BASE/export" -type f -name '*.jpg' | grep -q .; then
+  pass "real adapter after dry-run still exported the same batch"
+else
+  fail "real adapter after dry-run did not process the batch"
+fi
+assert_json_contains "$DRY_RESULT" '"dryRun"[[:space:]]*:[[:space:]]*false' "real run replaced dry-run result"
+assert_file "$DRY_BASE/state/sidecar/state.json" "real adapter after dry-run wrote sidecar state"
 
 # 2. manual-export adapter: exit 0, prepares JPEG and export result, records success.
 MANUAL_BASE="$TMP_ROOT/manual-export"
@@ -179,6 +215,8 @@ assert_json_status_success "$MANUAL_BASE/state/results/e2e-manual-export-batch.j
 assert_file "$MANUAL_BASE/state/sidecar/state.json" "manual-export wrote sidecar state"
 EXPORT_BATCH_DIR="$MANUAL_BASE/export/e2e-manual-export-batch"
 assert_file "$EXPORT_BATCH_DIR/result.json" "manual-export wrote export result"
+assert_mode_644 "$EXPORT_BATCH_DIR/result.json" "manual-export result is operator readable"
+assert_mode_644 "$MANUAL_BASE/state/results/e2e-manual-export-batch.json" "sidecar batch result is operator readable"
 if grep -Fq 'e2e-manual-export-batch' "$EXPORT_BATCH_DIR/result.json"; then
   pass "manual-export result records batch id"
 else
@@ -187,6 +225,7 @@ fi
 EXPORTED_JPEG="$(find "$EXPORT_BATCH_DIR" -maxdepth 1 -type f -name '*.jpg' | head -n 1)"
 if [[ -n "$EXPORTED_JPEG" && -s "$EXPORTED_JPEG" ]]; then
   pass "manual-export wrote prepared JPEG $(basename "$EXPORTED_JPEG")"
+  assert_mode_644 "$EXPORTED_JPEG" "manual-export JPEG is operator readable"
   JPEG_MAGIC="$(od -An -tx1 -N2 "$EXPORTED_JPEG" | tr -d ' \n')"
   if [[ "$JPEG_MAGIC" == "ffd8" ]]; then
     pass "manual-export JPEG starts with JPEG SOI marker"
@@ -225,6 +264,30 @@ if [[ -d "$AURA_BASE/export" ]] && find "$AURA_BASE/export" -type f | grep -q .;
   fail "aura-api failure must not silently export via manual-export"
 else
   pass "aura-api failure wrote no manual-export files"
+fi
+
+# 4. Discarded batch with missing staged file short-circuits to exit 0 before validation.
+DISCARD_BASE="$TMP_ROOT/discarded-corrupt"
+create_fixture "$DISCARD_BASE" "e2e-discarded-batch"
+mkdir -p "$DISCARD_BASE/state/results"
+cat >"$DISCARD_BASE/state/results/e2e-discarded-batch.json" <<'EOF'
+{
+  "schemaVersion" : 1,
+  "batchId" : "e2e-discarded-batch",
+  "status" : "discarded",
+  "startedAt" : "2027-01-01T12:00:00Z",
+  "finishedAt" : "2027-01-01T12:05:00Z",
+  "items" : []
+}
+EOF
+rm "$DISCARD_BASE/staging/batches/e2e-discarded-batch/asset-e2e.jpg"
+run_sidecar "$TMP_ROOT/discarded-corrupt.log" "manual-export" "$DISCARD_BASE/staging" "$DISCARD_BASE/state" "$DISCARD_BASE/export"
+assert_rc 0 "discarded batch with missing staged file"
+assert_log_contains "Skipped: true" "discarded batch reports skipped"
+if [[ -d "$DISCARD_BASE/export" ]] && find "$DISCARD_BASE/export" -type f | grep -q .; then
+  fail "discarded batch must not export files"
+else
+  pass "discarded batch wrote no export files"
 fi
 
 printf '\nE2E verification checks passed: %d (failures: %d)\n' "$CHECKS" "$FAILURES"

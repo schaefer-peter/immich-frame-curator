@@ -120,10 +120,79 @@ class AuraApiSpikeFollowupTest {
                         new CleanupAsset("sink-2", "local-sink-2"))));
 
         assertFalse(outcome.success());
+        assertFalse(outcome.retryable());
         assertTrue(outcome.removedSinkAssetIds().isEmpty());
         assertEquals(Set.of("sink-1", "sink-2"), outcome.failedSinkAssetIds());
         assertTrue(outcome.error().contains("remove_asset"), outcome.error());
         assertFalse(outcome.error().contains("token-secret"), outcome.error());
+        assertEquals(3, httpClient.requests.size());
+    }
+
+    @Test
+    void cleanupContinuesPastPermanentPerAssetFailureAndRemovesLaterAssets() {
+        AuraApiConfig config = tokenConfig(tempDir.resolve("aura-token.json"));
+        List<String> attempted = new ArrayList<>();
+        FakeAuraHttpClient httpClient = new FakeAuraHttpClient(request -> {
+            String path = request.uri().getPath();
+            if (path.equals("/v5/frames.json")) {
+                return json(200, "{\"frames\":[{\"id\":\"frame-1\"}]}");
+            }
+            if (path.equals("/v5/frames/frame-1/remove_asset.json")) {
+                JsonNode body = objectMapper.readTree(request.body());
+                String localId = body.at("/assets/0/asset_local_identifier").asString();
+                attempted.add(localId);
+                if ("local-sink-1".equals(localId)) {
+                    return json(200, "{\"number_failed\":1,\"error\":\"already gone\"}");
+                }
+                return json(200, "{\"number_failed\":0}");
+            }
+            throw new AssertionError("Unexpected request: " + request.uri());
+        });
+        AuraApiUploadAdapter adapter = new AuraApiUploadAdapter(config, httpClient, new FakeS3Uploader());
+
+        CleanupOutcome outcome = adapter.cleanup(new CleanupRequest(
+                "aura",
+                List.of(
+                        new CleanupAsset("sink-1", "local-sink-1"),
+                        new CleanupAsset("sink-2", "local-sink-2"),
+                        new CleanupAsset("sink-3", "local-sink-3"))));
+
+        assertFalse(outcome.success());
+        assertFalse(outcome.retryable());
+        assertEquals(Set.of("sink-2", "sink-3"), outcome.removedSinkAssetIds());
+        assertEquals(Set.of("sink-1"), outcome.failedSinkAssetIds());
+        assertTrue(outcome.error().contains("remove_asset"), outcome.error());
+        assertEquals(List.of("local-sink-1", "local-sink-2", "local-sink-3"), attempted);
+        assertEquals(4, httpClient.requests.size());
+    }
+
+    @Test
+    void cleanupRetryableRateLimitAbortsRemainingTargetsForRetry() {
+        AuraApiConfig config = tokenConfig(tempDir.resolve("aura-token.json"));
+        FakeAuraHttpClient httpClient = new FakeAuraHttpClient(request -> {
+            String path = request.uri().getPath();
+            if (path.equals("/v5/frames.json")) {
+                return json(200, "{\"frames\":[{\"id\":\"frame-1\"}]}");
+            }
+            if (path.equals("/v5/frames/frame-1/remove_asset.json")) {
+                return json(429, "{\"error\":\"too many requests\"}");
+            }
+            throw new AssertionError("Unexpected request: " + request.uri());
+        });
+        AuraApiUploadAdapter adapter = new AuraApiUploadAdapter(config, httpClient, new FakeS3Uploader());
+
+        CleanupOutcome outcome = adapter.cleanup(new CleanupRequest(
+                "aura",
+                List.of(
+                        new CleanupAsset("sink-1", "local-sink-1"),
+                        new CleanupAsset("sink-2", "local-sink-2"),
+                        new CleanupAsset("sink-3", "local-sink-3"))));
+
+        assertFalse(outcome.success());
+        assertTrue(outcome.retryable());
+        assertTrue(outcome.removedSinkAssetIds().isEmpty());
+        assertEquals(Set.of("sink-1", "sink-2", "sink-3"), outcome.failedSinkAssetIds());
+        assertTrue(outcome.error().contains("429"), outcome.error());
         assertEquals(2, httpClient.requests.size());
     }
 
@@ -143,6 +212,7 @@ class AuraApiSpikeFollowupTest {
                 "aura", List.of(new CleanupAsset("sink-1", "local-sink-1"))));
 
         assertFalse(outcome.success());
+        assertFalse(outcome.retryable());
         assertTrue(outcome.removedSinkAssetIds().isEmpty());
         assertEquals(Set.of("sink-1"), outcome.failedSinkAssetIds());
         assertTrue(outcome.error().contains("401"), outcome.error());

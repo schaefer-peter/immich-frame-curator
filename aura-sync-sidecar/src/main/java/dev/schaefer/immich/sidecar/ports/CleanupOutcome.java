@@ -6,7 +6,8 @@ public record CleanupOutcome(
         boolean success,
         Set<String> removedSinkAssetIds,
         Set<String> failedSinkAssetIds,
-        String error) {
+        String error,
+        boolean retryable) {
 
     public CleanupOutcome {
         removedSinkAssetIds = removedSinkAssetIds == null ? Set.of() : Set.copyOf(removedSinkAssetIds);
@@ -14,11 +15,19 @@ public record CleanupOutcome(
     }
 
     public static CleanupOutcome success(Set<String> removedSinkAssetIds) {
-        return new CleanupOutcome(true, removedSinkAssetIds, Set.of(), null);
+        return new CleanupOutcome(true, removedSinkAssetIds, Set.of(), null, false);
     }
 
     public static CleanupOutcome failure(
             String error, Set<String> removedSinkAssetIds, Set<String> failedSinkAssetIds) {
-        return new CleanupOutcome(false, removedSinkAssetIds, failedSinkAssetIds, error);
+        return failure(error, removedSinkAssetIds, failedSinkAssetIds, true);
+    }
+
+    public static CleanupOutcome failure(
+            String error,
+            Set<String> removedSinkAssetIds,
+            Set<String> failedSinkAssetIds,
+            boolean retryable) {
+        return new CleanupOutcome(false, removedSinkAssetIds, failedSinkAssetIds, error, retryable);
     }
 }

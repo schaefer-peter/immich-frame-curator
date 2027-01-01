@@ -1,8 +1,9 @@
 pluginManagement {
     val spotbugsPluginVersion = providers.gradleProperty("spotbugsPluginVersion").get()
+    val quarkusPlatformVersion = providers.gradleProperty("quarkusPlatformVersion").get()
     plugins {
         id("com.github.spotbugs") version spotbugsPluginVersion
-        id("io.quarkus") version "4.0.2.1"
+        id("io.quarkus") version quarkusPlatformVersion
     }
     repositories {
         gradlePluginPortal()

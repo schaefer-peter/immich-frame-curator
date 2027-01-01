@@ -125,6 +125,18 @@ public class LocalStagingSink implements FrameSink {
         int skipped = 0;
 
         for (FrameAsset asset : batch.assets()) {
+            if (asset.width() == null
+                    || asset.height() == null
+                    || asset.width() <= 0
+                    || asset.height() <= 0) {
+                skipped++;
+                LOG.warnf(
+                        "Skipping Immich asset %s: unknown or invalid dimensions %sx%s",
+                        asset.assetId(),
+                        asset.width(),
+                        asset.height());
+                continue;
+            }
             Optional<byte[]> downloaded;
             try {
                 downloaded = assetSource.downloadOriginal(asset.assetId());
@@ -171,7 +183,8 @@ public class LocalStagingSink implements FrameSink {
 
         if (items.isEmpty()) {
             throw new IllegalStateException(
-                    "No asset could be staged for batch " + batchId + "; skipped " + skipped + " failed download(s)");
+                    "No asset could be staged for batch " + batchId + "; skipped " + skipped
+                            + " unavailable or invalid-dimension asset(s)");
         }
 
         Manifest manifest = new Manifest(
@@ -190,7 +203,7 @@ public class LocalStagingSink implements FrameSink {
                     "Failed to write staging manifest in " + stagingDirectory, failure);
         }
         LOG.infof(
-                "Staged %d of %d asset(s) in batch %s; skipped %d failed download(s)",
+                "Staged %d of %d asset(s) in batch %s; skipped %d unavailable or invalid-dimension asset(s)",
                 items.size(),
                 batch.assets().size(),
                 batchId,

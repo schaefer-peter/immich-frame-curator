@@ -14,6 +14,8 @@ import io.quarkus.runtime.annotations.QuarkusMain;
 import jakarta.inject.Inject;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
 import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -25,10 +27,12 @@ import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Objects;
 import java.util.Set;
+import org.jboss.logging.Logger;
 
 @QuarkusMain
 public class SidecarMain implements QuarkusApplication {
 
+    private static final Logger LOG = Logger.getLogger(SidecarMain.class);
     private static final String USAGE =
             "Usage: aura-sync-sidecar (configure SIDECAR_STAGING_DIR, SIDECAR_STATE_DIR and SIDECAR_ADAPTER)";
     private static final int MAX_CAUSE_DEPTH = 10;
@@ -95,7 +99,21 @@ public class SidecarMain implements QuarkusApplication {
 
     private int fail(String context, Throwable failure, SecretRedactor redactor) {
         err.println(context + ": " + formatFailure(failure, redactor));
+        if (LOG.isDebugEnabled()) {
+            LOG.debugf(
+                    "Sidecar failure stack trace (%s): %s",
+                    context,
+                    formatStackTrace(failure, redactor));
+        }
         return SidecarRunResult.EXIT_FATAL;
+    }
+
+    static String formatStackTrace(Throwable failure, SecretRedactor redactor) {
+        StringWriter writer = new StringWriter();
+        PrintWriter printWriter = new PrintWriter(writer);
+        failure.printStackTrace(printWriter);
+        printWriter.flush();
+        return redactor.redact(writer.toString());
     }
 
     private RunLock acquireRunLock() {

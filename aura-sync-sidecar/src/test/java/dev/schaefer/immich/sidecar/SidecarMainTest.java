@@ -194,6 +194,8 @@ class SidecarMainTest {
         assertEquals(BatchResult.CURRENT_SCHEMA_VERSION, result.schemaVersion());
         assertEquals(manifest.batchId(), result.batchId());
         assertEquals(BatchStatus.SUCCESS, result.status());
+        assertTrue(result.dryRun());
+        assertEquals(dev.schaefer.immich.manifest.CleanupStatus.SKIPPED, result.cleanupStatus());
         assertEquals(NOW, result.startedAt());
         assertEquals(NOW, result.finishedAt());
         assertEquals(2, result.items().size());
@@ -209,17 +211,11 @@ class SidecarMainTest {
                 result.items().get(0).localIdentifier().equals(result.items().get(1).localIdentifier()));
 
         Path stateFile = stateDir.resolve("sidecar/state.json");
-        assertTrue(Files.isRegularFile(stateFile));
-        SidecarState state = objectMapper.readValue(stateFile.toFile(), SidecarState.class);
-        assertEquals(SidecarState.CURRENT_SCHEMA_VERSION, state.schemaVersion());
-        assertEquals("batch-1", state.lastBatchId());
-        assertEquals(BatchStatus.SUCCESS, state.lastBatchStatus());
-        assertEquals(NOW, state.updatedAt());
-        assertTrue(state.trackedAssets().isEmpty());
+        assertFalse(Files.exists(stateFile));
         assertEquals(
                 List.of("results", "sidecar"),
                 directoryNames(stateDir));
-        assertEquals(List.of("run.lock", "state.json"), directoryNames(stateDir.resolve("sidecar")));
+        assertEquals(List.of("run.lock"), directoryNames(stateDir.resolve("sidecar")));
         assertEquals(List.of("batch-1.json"), directoryNames(stateDir.resolve("results")));
     }
 
@@ -236,43 +232,33 @@ class SidecarMainTest {
         Path stagingDir = tempDir.resolve("staging");
         Path stateDir = tempDir.resolve("state");
         writeFixture(stagingDir, "batch-1", List.of("asset-a"));
-        TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("dry-run"));
-        assertEquals(0, runMain(config, new UploadPortFactory()).exitCode());
+        TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("fake"));
+        AtomicInteger calls = new AtomicInteger();
+        UploadPort port = TestUploadPorts.port(
+                "fake",
+                assetId -> {
+                    calls.incrementAndGet();
+                    return UploadOutcome.uploaded("sink-1");
+                },
+                request -> CleanupOutcome.success(Set.of()));
+        UploadPortFactory factory = new UploadPortFactory() {
+            @Override
+            public UploadPort create(Optional<String> configuredAdapter) {
+                return port;
+            }
+        };
+        assertEquals(0, runMain(config, factory).exitCode());
+        assertEquals(1, calls.get());
 
         Path resultFile = stateDir.resolve("results/batch-1.json");
         Path stateFile = stateDir.resolve("sidecar/state.json");
         byte[] firstResult = Files.readAllBytes(resultFile);
         byte[] firstState = Files.readAllBytes(stateFile);
 
-        AtomicInteger calls = new AtomicInteger();
-        UploadPort failingPort = new UploadPort() {
-            @Override
-            public String adapterName() {
-                return "failing";
-            }
-
-            @Override
-            public UploadOutcome upload(UploadRequest request) {
-                calls.incrementAndGet();
-                return UploadOutcome.failed("must not be called");
-            }
-
-            @Override
-            public CleanupOutcome cleanup(CleanupRequest request) {
-                return CleanupOutcome.success(Set.of());
-            }
-        };
-        UploadPortFactory factory = new UploadPortFactory() {
-            @Override
-            public UploadPort create(Optional<String> configuredAdapter) {
-                return failingPort;
-            }
-        };
-
         RunResult second = runMain(config, factory);
 
         assertEquals(0, second.exitCode(), second.err());
-        assertEquals(0, calls.get());
+        assertEquals(1, calls.get());
         assertTrue(second.out().contains("Skipped: true"), second.out());
         assertArrayEquals(firstResult, Files.readAllBytes(resultFile));
         assertArrayEquals(firstState, Files.readAllBytes(stateFile));
@@ -403,11 +389,21 @@ class SidecarMainTest {
         Path stagingDir = tempDir.resolve("staging");
         Path stateDir = tempDir.resolve("state");
         writeFixture(stagingDir, "batch-1", List.of("asset-a"));
-        TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("dry-run"));
-        assertEquals(0, runMain(config, new UploadPortFactory()).exitCode());
+        TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("fake"));
+        UploadPort port = TestUploadPorts.port(
+                "fake",
+                assetId -> UploadOutcome.uploaded("sink-" + assetId),
+                request -> CleanupOutcome.success(Set.of()));
+        UploadPortFactory factory = new UploadPortFactory() {
+            @Override
+            public UploadPort create(Optional<String> configuredAdapter) {
+                return port;
+            }
+        };
+        assertEquals(0, runMain(config, factory).exitCode());
 
         writeFixture(stagingDir, "batch-2", List.of("asset-b"));
-        assertEquals(0, runMain(config, new UploadPortFactory()).exitCode());
+        assertEquals(0, runMain(config, factory).exitCode());
 
         BatchResult first = objectMapper.readValue(
                 stateDir.resolve("results/batch-1.json").toFile(), BatchResult.class);
@@ -668,15 +664,25 @@ class SidecarMainTest {
         Path stagingDir = tempDir.resolve("staging");
         Path stateDir = tempDir.resolve("state");
         writeFixture(stagingDir, "batch-1", List.of("asset-a"));
-        TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("dry-run"));
+        TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("fake"));
         Path lockFile = stateDir.resolve("sidecar/run.lock");
         Files.createDirectories(lockFile.getParent());
+        UploadPort port = TestUploadPorts.port(
+                "fake",
+                assetId -> UploadOutcome.uploaded("sink-1"),
+                request -> CleanupOutcome.success(Set.of()));
+        UploadPortFactory factory = new UploadPortFactory() {
+            @Override
+            public UploadPort create(Optional<String> configuredAdapter) {
+                return port;
+            }
+        };
 
         try (FileChannel channel = FileChannel.open(
                         lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
                 FileLock heldLock = channel.tryLock()) {
             assertNotNull(heldLock);
-            RunResult blocked = runMain(config, new UploadPortFactory());
+            RunResult blocked = runMain(config, factory);
 
             assertEquals(1, blocked.exitCode(), blocked.err());
             assertTrue(blocked.err().contains("Another sidecar run is already in progress"), blocked.err());
@@ -684,7 +690,7 @@ class SidecarMainTest {
             assertFalse(Files.exists(stateDir.resolve("results/batch-1.json")));
         }
 
-        RunResult completed = runMain(config, new UploadPortFactory());
+        RunResult completed = runMain(config, factory);
 
         assertEquals(0, completed.exitCode(), completed.err());
         assertTrue(Files.exists(stateDir.resolve("sidecar/state.json")));
