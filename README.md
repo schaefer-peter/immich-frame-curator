@@ -524,11 +524,9 @@ S3, Cognito, or Immich calls.
 
 ## Credits and provenance
 
-The Aura Frames API has no official public upload API or SDK. The Java Aura API adapter
-in this repository is an independent implementation based on public reverse-engineering
-work and community observations; see [CREDITS.md](CREDITS.md) for the community
-projects, their licenses, and the provenance of the API details. This project is
-licensed under the [MIT License](LICENSE).
+The Aura Frames API is unofficial and was reverse-engineered by the community; see
+[CREDITS.md](CREDITS.md) for the referenced projects, their licenses, and provenance.
+This project is licensed under the [MIT License](LICENSE).
 
 See [docs/adr/0001-architecture.md](docs/adr/0001-architecture.md) for the original
 architecture decisions.
