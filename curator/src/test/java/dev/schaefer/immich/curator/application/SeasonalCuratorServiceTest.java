@@ -192,6 +192,66 @@ class SeasonalCuratorServiceTest {
     }
 
     @Test
+    void selectionExcludesUnknownDimensionsWithoutConsumingBatchSlots() {
+        Path stateFile = tempDir.resolve("data/state.json");
+        JsonFileStateStore stateStore = new JsonFileStateStore(stateFile, objectMapper);
+        Instant firstCapture = Instant.parse("2025-12-22T10:00:00Z");
+        ImmichAsset missingDimensions = new ImmichAsset(
+                "asset-a-missing", "IMAGE", "missing.jpg", firstCapture,
+                false, false, false, null, null);
+        ImmichAsset zeroDimensions = new ImmichAsset(
+                "asset-b-zero", "IMAGE", "zero.jpg", firstCapture.plusSeconds(3600),
+                false, false, false, 0, 3000);
+        ImmichAsset valid = new ImmichAsset(
+                "asset-c-valid", "IMAGE", "valid.jpg", firstCapture.plusSeconds(7200),
+                false, false, false, 4000, 3000);
+        ImmichAssetSource source = () -> List.of(missingDimensions, zeroDimensions, valid);
+        RecordingSink sink = new RecordingSink("recording");
+        TimeWindowScorer seasonalFilter = new SeasonalWindowFilter(14, false, true, null, null);
+        SeasonalCuratorService service = serviceWithScorer(
+                stateStore, sink, CLOCK, 1, seasonalFilter, source);
+
+        CuratorRunResult result = service.run(false);
+
+        assertEquals(
+                List.of("asset-c-valid"),
+                result.selectedAssets().stream().map(scored -> scored.asset().id()).toList());
+        assertTrue(result.syncResult().applied());
+        assertEquals(List.of("asset-c-valid"), result.syncResult().assetIds());
+    }
+
+    @Test
+    void allUnknownDimensionsCompleteAsNoSelectionInsteadOfFailingStaging() {
+        Path stateFile = tempDir.resolve("data/state.json");
+        Path stagingDirectory = tempDir.resolve("staging");
+        JsonFileStateStore stateStore = new JsonFileStateStore(stateFile, objectMapper);
+        Instant seasonalCapture = Instant.parse("2025-12-22T10:00:00Z");
+        ImmichAsset missing = new ImmichAsset(
+                "asset-missing", "IMAGE", "missing.jpg", seasonalCapture,
+                false, false, false, null, null);
+        ImmichAsset zero = new ImmichAsset(
+                "asset-zero", "IMAGE", "zero.jpg", seasonalCapture,
+                false, false, false, 0, 0);
+        ImmichAssetSource source = () -> List.of(missing, zero);
+        LocalStagingSink sink = new LocalStagingSink(stagingDirectory, objectMapper, source);
+        SeasonalCuratorService service = serviceWithScorer(
+                stateStore,
+                sink,
+                CLOCK,
+                10,
+                new SeasonalWindowFilter(14, false, true, null, null),
+                source);
+
+        CuratorRunResult result = service.run(false);
+
+        assertTrue(result.selectedAssets().isEmpty());
+        assertFalse(result.syncResult().applied());
+        assertTrue(stateStore.load().pendingUploads().isEmpty());
+        assertEquals(LocalDate.of(2026, 12, 22), stateStore.load().lastSuccessfulRunDate());
+        assertFalse(Files.exists(stagingDirectory));
+    }
+
+    @Test
     void runFailsWithoutReplacingManifestWhenNoSelectedAssetCanBeDownloaded() throws IOException {
         Path stateFile = tempDir.resolve("data/state.json");
         Path stagingDirectory = tempDir.resolve("staging");
@@ -602,6 +662,27 @@ class SeasonalCuratorServiceTest {
                 ZoneOffset.UTC,
                 maxPerDay,
                 maxPerYear,
+                clock);
+    }
+
+    private SeasonalCuratorService serviceWithScorer(
+            CuratorStateStore stateStore,
+            FrameSink sink,
+            Clock clock,
+            int batchSize,
+            TimeWindowScorer scorer,
+            ImmichAssetSource source) {
+        return new SeasonalCuratorService(
+                source,
+                scorer,
+                new SeriesDeduplicator(10, 1, ZoneOffset.UTC),
+                new CooldownFilter(30),
+                stateStore,
+                sink,
+                batchSize,
+                ZoneOffset.UTC,
+                3,
+                10,
                 clock);
     }
 

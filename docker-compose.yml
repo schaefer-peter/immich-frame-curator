@@ -36,7 +36,7 @@ services:
       CURATOR_INCLUDE_FAVORITES_ONLY: "${CURATOR_INCLUDE_FAVORITES_ONLY:-false}"
       CURATOR_EXCLUDE_VIDEOS: "${CURATOR_EXCLUDE_VIDEOS:-true}"
       CURATOR_EXCLUDE_SCREENSHOTS: "${CURATOR_EXCLUDE_SCREENSHOTS:-true}"
-      CURATOR_EXCLUDED_EXTENSIONS: "${CURATOR_EXCLUDED_EXTENSIONS:-nef,cr2,cr3,arw,dng,rw2,orf,raf,pef,srw,heic,heif,webp,avif,jxl}"
+      CURATOR_EXCLUDED_EXTENSIONS: "${CURATOR_EXCLUDED_EXTENSIONS:-nef,cr2,cr3,arw,dng,rw2,orf,raf,pef,srw,3fr,ari,cap,cin,crw,dcr,erf,fff,iiq,k25,kdc,mrw,nrw,ori,raw,rwl,sr2,srf,x3f,heic,heif,hif,webp,avif,jxl,jp2,psd,svg}"
       CURATOR_MIN_WIDTH: "${CURATOR_MIN_WIDTH:-800}"
       CURATOR_MIN_HEIGHT: "${CURATOR_MIN_HEIGHT:-600}"
       CURATOR_PREFERRED_WIDTH: "${CURATOR_PREFERRED_WIDTH:-1600}"
