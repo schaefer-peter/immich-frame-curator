@@ -290,5 +290,10 @@ class CuratorMainTest {
         public int preferredHeight() {
             return 1200;
         }
+
+        @Override
+        public String cleanupPolicy() {
+            return "replace-tracked";
+        }
     }
 }

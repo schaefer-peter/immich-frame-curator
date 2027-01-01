@@ -11,11 +11,32 @@ public record BatchResult(
         BatchStatus status,
         Instant startedAt,
         Instant finishedAt,
-        List<BatchResultItem> items) {
+        List<BatchResultItem> items,
+        CleanupStatus cleanupStatus,
+        String cleanupError) {
 
     public static final int CURRENT_SCHEMA_VERSION = 1;
 
     public BatchResult {
         items = items == null ? List.of() : List.copyOf(items);
+        cleanupStatus = cleanupStatus == null ? CleanupStatus.DEFAULT : cleanupStatus;
+    }
+
+    public BatchResult(
+            int schemaVersion,
+            String batchId,
+            BatchStatus status,
+            Instant startedAt,
+            Instant finishedAt,
+            List<BatchResultItem> items) {
+        this(
+                schemaVersion,
+                batchId,
+                status,
+                startedAt,
+                finishedAt,
+                items,
+                CleanupStatus.DEFAULT,
+                null);
     }
 }

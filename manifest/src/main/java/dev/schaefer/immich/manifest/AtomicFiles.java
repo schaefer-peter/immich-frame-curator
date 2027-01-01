@@ -1,4 +1,4 @@
-package dev.schaefer.immich.sidecar.adapters.fs;
+package dev.schaefer.immich.manifest;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;

@@ -6,11 +6,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import dev.schaefer.immich.manifest.BatchResult;
 import dev.schaefer.immich.manifest.BatchStatus;
 import dev.schaefer.immich.manifest.CleanupPolicy;
+import dev.schaefer.immich.manifest.CleanupStatus;
+import dev.schaefer.immich.manifest.Manifest;
+import dev.schaefer.immich.manifest.ManifestReader;
+import dev.schaefer.immich.manifest.ManifestWindow;
 import dev.schaefer.immich.manifest.ItemStatus;
 import dev.schaefer.immich.sidecar.adapters.state.FileBatchResultStore;
 import dev.schaefer.immich.sidecar.adapters.state.JsonSidecarStateStore;
 import dev.schaefer.immich.sidecar.application.SidecarRunResult;
 import dev.schaefer.immich.sidecar.application.SidecarRunSettings;
+import dev.schaefer.immich.sidecar.application.SidecarService;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import java.time.Clock;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import dev.schaefer.immich.sidecar.domain.SidecarState;
 import dev.schaefer.immich.sidecar.domain.TrackedAsset;
 import dev.schaefer.immich.sidecar.ports.CleanupOutcome;
@@ -59,6 +70,7 @@ class SidecarCleanupTest {
 
         assertEquals(0, run.exitCode());
         assertEquals(BatchStatus.SUCCESS, run.result().status());
+        assertEquals(CleanupStatus.SUCCEEDED, run.result().cleanupStatus());
         assertEquals(1, cleanupRequests.size());
         assertEquals("aura", cleanupRequests.get(0).sinkId());
         assertEquals(Set.of("sink-old-1", "sink-old-2"), cleanupRequests.get(0).sinkAssetIds());
@@ -231,6 +243,7 @@ class SidecarCleanupTest {
 
         assertEquals(0, run.exitCode());
         assertEquals(BatchStatus.SUCCESS, run.result().status());
+        assertEquals(CleanupStatus.SKIPPED, run.result().cleanupStatus());
         assertTrue(cleanupRequests.isEmpty());
         SidecarState state = new JsonSidecarStateStore(stateDir).load();
         assertEquals(
@@ -266,8 +279,11 @@ class SidecarCleanupTest {
         SidecarRunResult firstRun = SidecarTestSupport.service(stateDir, settings, new ArrayList<>())
                 .run(stagingDir, firstPort);
 
-        assertEquals(2, firstRun.exitCode());
-        assertEquals(BatchStatus.PARTIAL, firstRun.result().status());
+        assertEquals(0, firstRun.exitCode());
+        assertEquals(BatchStatus.SUCCESS, firstRun.result().status());
+        assertEquals(CleanupStatus.FAILED, firstRun.result().cleanupStatus());
+        assertNotNull(firstRun.result().cleanupError());
+        assertTrue(firstRun.result().cleanupError().contains("sink-old-2"), firstRun.result().cleanupError());
         assertEquals(List.of("asset-a"), uploadCalls);
         assertEquals(List.of(new CleanupRequest("aura", Set.of("sink-old-1", "sink-old-2"))),
                 firstCleanupRequests);
@@ -294,6 +310,8 @@ class SidecarCleanupTest {
 
         assertEquals(0, retryRun.exitCode());
         assertEquals(BatchStatus.SUCCESS, retryRun.result().status());
+        assertEquals(CleanupStatus.SUCCEEDED, retryRun.result().cleanupStatus());
+        assertTrue(retryRun.result().cleanupError() == null);
         assertTrue(retryUploadCalls.isEmpty());
         assertEquals(List.of(new CleanupRequest("aura", Set.of("sink-old-2"))), retryCleanupRequests);
         assertEquals(ItemStatus.UPLOADED, retryRun.result().items().get(0).status());
@@ -306,10 +324,12 @@ class SidecarCleanupTest {
                 .find("batch-cleanup-retry")
                 .orElseThrow();
         assertEquals(BatchStatus.SUCCESS, stored.status());
+        assertEquals(CleanupStatus.SUCCEEDED, stored.cleanupStatus());
+        assertTrue(stored.cleanupError() == null);
     }
 
     @Test
-    void cleanupExceptionRetainsAllTrackingAndMarksBatchPartial() throws IOException {
+    void cleanupExceptionRetainsAllTrackingAndKeepsAcceptedBatchSuccess() throws IOException {
         Path stagingDir = tempDir.resolve("staging");
         Path stateDir = tempDir.resolve("state");
         SidecarTestSupport.writeManifest(stagingDir, "batch-cleanup-throws", List.of("asset-a"));
@@ -335,13 +355,59 @@ class SidecarCleanupTest {
         SidecarRunResult run = SidecarTestSupport.service(stateDir, settings, new ArrayList<>())
                 .run(stagingDir, port);
 
-        assertEquals(2, run.exitCode());
-        assertEquals(BatchStatus.PARTIAL, run.result().status());
+        assertEquals(0, run.exitCode());
+        assertEquals(BatchStatus.SUCCESS, run.result().status());
+        assertEquals(CleanupStatus.FAILED, run.result().cleanupStatus());
+        assertNotNull(run.result().cleanupError());
+        assertTrue(run.result().cleanupError().contains("cleanup transport error"), run.result().cleanupError());
         assertEquals(ItemStatus.UPLOADED, run.result().items().get(0).status());
         SidecarState state = new JsonSidecarStateStore(stateDir).load();
         assertEquals(
                 Set.of("sink-old", "sink-a"),
                 Set.copyOf(state.trackedAssets().stream().map(TrackedAsset::sinkAssetId).toList()));
+    }
+
+    @Test
+    void emptyManifestGuardNeverTriggersCleanupOrStateChanges() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        SidecarTestSupport.writeManifest(stagingDir, "batch-nonempty", List.of("asset-a"));
+        SidecarTestSupport.seedTracked(stateDir, List.of(tracked("batch-old", "asset-old", "sink-old")));
+        String stateBefore = java.nio.file.Files.readString(stateDir.resolve("sidecar/state.json"));
+        ManifestReader emptyReader = new ManifestReader() {
+            @Override
+            public Manifest readAndValidate(Path ignored) {
+                return new Manifest(
+                        Manifest.CURRENT_SCHEMA_VERSION,
+                        "batch-empty",
+                        SidecarTestSupport.GENERATED_AT,
+                        Manifest.SINK_ID,
+                        false,
+                        new ManifestWindow(LocalDate.of(2026, 12, 22), 14, 14),
+                        CleanupPolicy.REPLACE_TRACKED,
+                        List.of());
+            }
+        };
+        List<CleanupRequest> cleanupRequests = new ArrayList<>();
+        UploadPort port = port(
+                assetId -> UploadOutcome.uploaded("sink-" + assetId),
+                request -> {
+                    cleanupRequests.add(request);
+                    return CleanupOutcome.success(request.sinkAssetIds());
+                });
+        SidecarService service = new SidecarService(
+                emptyReader,
+                new JsonSidecarStateStore(stateDir),
+                new FileBatchResultStore(stateDir),
+                Clock.fixed(SidecarTestSupport.NOW, ZoneOffset.UTC),
+                new SidecarRunSettings(0, 1, List.of(), 1.0),
+                millis -> { });
+        IllegalArgumentException failure =
+                assertThrows(IllegalArgumentException.class, () -> service.run(stagingDir, port));
+        assertTrue(failure.getMessage().contains("items"), failure.getMessage());
+        assertTrue(cleanupRequests.isEmpty());
+        assertEquals(stateBefore, java.nio.file.Files.readString(stateDir.resolve("sidecar/state.json")));
+        assertFalse(java.nio.file.Files.exists(stateDir.resolve("results/batch-empty.json")));
     }
 
     private static TrackedAsset tracked(String batchId, String assetId, String sinkAssetId) {

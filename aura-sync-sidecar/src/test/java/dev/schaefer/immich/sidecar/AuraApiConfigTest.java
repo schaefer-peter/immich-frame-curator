@@ -39,7 +39,9 @@ class AuraApiConfigTest {
 
         assertEquals(Set.of("frame-1", "frame-2"), resolved.allowedFrameIds());
         assertEquals("frame-2", resolved.frameId());
-        assertEquals(stateDir.toAbsolutePath().normalize().resolve("aura-token.json"), resolved.tokenCacheFile());
+        assertEquals(
+                stateDir.toAbsolutePath().normalize().resolve("sidecar").resolve("aura-token.json"),
+                resolved.tokenCacheFile());
         assertEquals("https://api.pushd.com/v5", resolved.apiBaseUrl());
         assertFalse(resolved.loginEnabled());
     }

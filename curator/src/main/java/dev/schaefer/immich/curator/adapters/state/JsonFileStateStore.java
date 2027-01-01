@@ -1,6 +1,6 @@
 package dev.schaefer.immich.curator.adapters.state;
 
-import dev.schaefer.immich.curator.adapters.fs.AtomicFiles;
+import dev.schaefer.immich.manifest.AtomicFiles;
 import dev.schaefer.immich.curator.config.CuratorConfig;
 import dev.schaefer.immich.curator.domain.CuratorState;
 import dev.schaefer.immich.curator.domain.PendingUpload;

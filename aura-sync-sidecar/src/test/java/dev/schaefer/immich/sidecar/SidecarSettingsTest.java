@@ -37,12 +37,11 @@ class SidecarSettingsTest {
 
         assertEquals(2000, settings.delayBetweenAssetsMs());
         assertEquals(3, settings.maxAttempts());
-        assertEquals(List.of(2000L, 4000L, 8000L), settings.retryBackoffMs());
+        assertEquals(List.of(2000L, 4000L), settings.retryBackoffMs());
         assertEquals(1.0, settings.minSuccessRatio());
         assertEquals(2000, settings.backoffMillisForRetry(1));
         assertEquals(4000, settings.backoffMillisForRetry(2));
-        assertEquals(8000, settings.backoffMillisForRetry(3));
-        assertEquals(8000, settings.backoffMillisForRetry(4));
+        assertEquals(4000, settings.backoffMillisForRetry(3));
     }
 
     @Test
@@ -101,7 +100,7 @@ class SidecarSettingsTest {
         SidecarConfig base = TestSidecarConfigs.validAura(
                 stateDir, tempDir.resolve("export"), "frame-1", "frame-1");
         SidecarConfig invalidRatioConfig = TestSidecarConfigs.withRunSettings(
-                base, 0, 3, "2000,4000,8000", 1.5);
+                base, 0, 3, "2000,4000", 1.5);
         SidecarConfig configured = new SidecarConfig() {
             @Override
             public Path stagingDir() {
@@ -165,7 +164,7 @@ class SidecarSettingsTest {
         assertEquals(1, exitCode);
         assertTrue(err.toString(StandardCharsets.UTF_8).contains("min-success-ratio"),
                 err.toString(StandardCharsets.UTF_8));
-        assertFalse(Files.exists(stateDir.resolve("sidecar-state.json")));
+        assertFalse(Files.exists(stateDir.resolve("sidecar/state.json")));
         assertFalse(Files.exists(stateDir.resolve("results/batch-invalid-ratio.json")));
     }
 }

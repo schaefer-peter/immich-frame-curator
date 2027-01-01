@@ -202,7 +202,7 @@ class SidecarMainTest {
         assertFalse(
                 result.items().get(0).localIdentifier().equals(result.items().get(1).localIdentifier()));
 
-        Path stateFile = stateDir.resolve("sidecar-state.json");
+        Path stateFile = stateDir.resolve("sidecar/state.json");
         assertTrue(Files.isRegularFile(stateFile));
         SidecarState state = objectMapper.readValue(stateFile.toFile(), SidecarState.class);
         assertEquals(SidecarState.CURRENT_SCHEMA_VERSION, state.schemaVersion());
@@ -211,8 +211,9 @@ class SidecarMainTest {
         assertEquals(NOW, state.updatedAt());
         assertTrue(state.trackedAssets().isEmpty());
         assertEquals(
-                List.of("results", "sidecar-state.json"),
+                List.of("results", "sidecar"),
                 directoryNames(stateDir));
+        assertEquals(List.of("state.json"), directoryNames(stateDir.resolve("sidecar")));
         assertEquals(List.of("batch-1.json"), directoryNames(stateDir.resolve("results")));
     }
 
@@ -233,7 +234,7 @@ class SidecarMainTest {
         assertEquals(0, runMain(config, new UploadPortFactory()).exitCode());
 
         Path resultFile = stateDir.resolve("results/batch-1.json");
-        Path stateFile = stateDir.resolve("sidecar-state.json");
+        Path stateFile = stateDir.resolve("sidecar/state.json");
         byte[] firstResult = Files.readAllBytes(resultFile);
         byte[] firstState = Files.readAllBytes(stateFile);
 
@@ -269,6 +270,62 @@ class SidecarMainTest {
         assertTrue(second.out().contains("Skipped: true"), second.out());
         assertArrayEquals(firstResult, Files.readAllBytes(resultFile));
         assertArrayEquals(firstState, Files.readAllBytes(stateFile));
+    }
+
+    @Test
+    void discardedResultIsSkippedWithoutUploadingOrMutatingResult() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        writeFixture(stagingDir, "batch-discarded", List.of("asset-a"));
+        Path resultFile = stateDir.resolve("results/batch-discarded.json");
+        Files.createDirectories(resultFile.getParent());
+        String discardedJson = """
+                {
+                  "schemaVersion": 1,
+                  "batchId": "batch-discarded",
+                  "status": "discarded",
+                  "startedAt": "2026-12-22T12:00:00Z",
+                  "finishedAt": "2026-12-22T12:05:00Z",
+                  "items": []
+                }
+                """;
+        Files.writeString(resultFile, discardedJson);
+        byte[] before = Files.readAllBytes(resultFile);
+        TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("dry-run"));
+        AtomicInteger calls = new AtomicInteger();
+        UploadPort failingPort = new UploadPort() {
+            @Override
+            public String adapterName() {
+                return "failing";
+            }
+
+            @Override
+            public UploadOutcome upload(UploadRequest request) {
+                calls.incrementAndGet();
+                return UploadOutcome.failed("must not be called");
+            }
+
+            @Override
+            public CleanupOutcome cleanup(CleanupRequest request) {
+                calls.incrementAndGet();
+                return CleanupOutcome.success(Set.of());
+            }
+        };
+        UploadPortFactory factory = new UploadPortFactory() {
+            @Override
+            public UploadPort create(Optional<String> configuredAdapter) {
+                return failingPort;
+            }
+        };
+
+        RunResult run = runMain(config, factory);
+
+        assertEquals(0, run.exitCode(), run.err());
+        assertEquals(0, calls.get());
+        assertTrue(run.out().contains("Skipped: true"), run.out());
+        assertTrue(run.out().contains("Status: discarded"), run.out());
+        assertArrayEquals(before, Files.readAllBytes(resultFile));
+        assertFalse(Files.exists(stateDir.resolve("sidecar/state.json")));
     }
 
     @Test
@@ -325,7 +382,7 @@ class SidecarMainTest {
         assertEquals(0, result.items().get(2).attempts());
 
         SidecarState state = objectMapper.readValue(
-                stateDir.resolve("sidecar-state.json").toFile(), SidecarState.class);
+                stateDir.resolve("sidecar/state.json").toFile(), SidecarState.class);
         assertEquals(BatchStatus.PARTIAL, state.lastBatchStatus());
         assertEquals(1, state.trackedAssets().size());
         assertEquals("asset-a", state.trackedAssets().get(0).assetId());
@@ -356,7 +413,7 @@ class SidecarMainTest {
         assertEquals(BatchResult.CURRENT_SCHEMA_VERSION, second.schemaVersion());
 
         SidecarState state = objectMapper.readValue(
-                stateDir.resolve("sidecar-state.json").toFile(), SidecarState.class);
+                stateDir.resolve("sidecar/state.json").toFile(), SidecarState.class);
         assertEquals("batch-2", state.lastBatchId());
     }
 
@@ -388,7 +445,7 @@ class SidecarMainTest {
         assertEquals(ItemStatus.UPLOADED, result.items().get(0).status());
         assertNull(result.items().get(0).sinkAssetId());
         SidecarState state = objectMapper.readValue(
-                stateDir.resolve("sidecar-state.json").toFile(), SidecarState.class);
+                stateDir.resolve("sidecar/state.json").toFile(), SidecarState.class);
         assertTrue(state.trackedAssets().isEmpty());
     }
 
@@ -407,7 +464,9 @@ class SidecarMainTest {
         Path stagingDir = tempDir.resolve("staging");
         Path stateDir = tempDir.resolve("state");
         stageFile(stagingDir, "batches/batch-1/asset-a.jpg", "image-bytes");
-        writeRawManifest(stagingDir, manifest("batch-1", "batches/batch-1/asset-a.jpg", "deadbeef", false, 1));
+        writeRawManifest(
+                stagingDir,
+                manifest("batch-1", "batches/batch-1/asset-a.jpg", "0".repeat(64), false, 1));
 
         assertFatalRejection(stagingDir, stateDir, "SHA-256 mismatch");
     }
@@ -467,7 +526,7 @@ class SidecarMainTest {
             assertEquals(1, run.exitCode(), run.err());
             assertTrue(run.err().contains(adapter), run.err());
             assertTrue(run.err().contains("AURA_FRAME_ID"), run.err());
-            assertFalse(Files.exists(stateDir.resolve("sidecar-state.json")));
+            assertFalse(Files.exists(stateDir.resolve("sidecar/state.json")));
             assertFalse(Files.exists(stateDir.resolve("results/batch-1.json")));
         }
 
@@ -480,7 +539,7 @@ class SidecarMainTest {
 
         assertEquals(1, missing.exitCode(), missing.err());
         assertTrue(missing.err().contains("configured explicitly"), missing.err());
-        assertFalse(Files.exists(missingState.resolve("sidecar-state.json")));
+        assertFalse(Files.exists(missingState.resolve("sidecar/state.json")));
         assertFalse(Files.exists(missingState.resolve("results/batch-1.json")));
     }
 
@@ -491,7 +550,7 @@ class SidecarMainTest {
 
         assertEquals(1, run.exitCode(), run.err());
         assertTrue(run.err().contains(expectedError), run.err());
-        assertFalse(Files.exists(stateDir.resolve("sidecar-state.json")));
+        assertFalse(Files.exists(stateDir.resolve("sidecar/state.json")));
         if (Files.isDirectory(stateDir.resolve("results"))) {
             try (var files = Files.list(stateDir.resolve("results"))) {
                 assertEquals(0, files.count());

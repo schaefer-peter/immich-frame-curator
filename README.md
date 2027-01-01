@@ -91,8 +91,10 @@ docker build --platform linux/amd64 -f aura-sync-sidecar/Containerfile.jvm -t au
 
 Both images run as non-root uid/gid `10001`, use a one-shot `java -jar` entrypoint,
 and bake no secrets. The sidecar image defaults to `/staging`, `/state`, `/export`
-via `SIDECAR_STAGING_DIR`, `SIDECAR_STATE_DIR`, `SIDECAR_EXPORT_DIR`; the curator image
-defaults to `/staging` and `/state/curator/state.json`.
+via `SIDECAR_STAGING_DIR`, `SIDECAR_STATE_DIR`, `SIDECAR_EXPORT_DIR`; sidecar state is
+`/state/sidecar/state.json`, the token cache defaults to `/state/sidecar/aura-token.json`,
+and results are `/state/results/<batchId>.json`. The curator image defaults to `/staging`
+and `/state/curator/state.json`.
 
 ## Configuration
 
@@ -126,6 +128,7 @@ Curator defaults (from `curator/src/main/resources/application.properties`):
 | `CURATOR_MIN_HEIGHT` | `600` | Minimum height filter (portrait-aware) |
 | `CURATOR_PREFERRED_WIDTH` | `1600` | Preferred frame width (Aura Aspen: 1600 px) |
 | `CURATOR_PREFERRED_HEIGHT` | `1200` | Preferred frame height (Aura Aspen: 1200 px) |
+| `CURATOR_CLEANUP_POLICY` | `replace-tracked` | Manifest cleanup policy: `replace-tracked` (default) or `none` |
 
 CLI flags: `--dry-run` and `--discard-open-batch`.
 
@@ -134,12 +137,12 @@ Sidecar defaults (from `aura-sync-sidecar/src/main/resources/application.propert
 | Environment | Default | Purpose |
 | --- | --- | --- |
 | `SIDECAR_STAGING_DIR` | `/staging` | Staging volume mount (read-only in the sidecar) |
-| `SIDECAR_STATE_DIR` | `/state` | Writable state volume (`sidecar-state.json`, `results/`, token cache) |
+| `SIDECAR_STATE_DIR` | `/state` | Writable state volume (`sidecar/state.json`, `sidecar/aura-token.json`, `results/`) |
 | `SIDECAR_EXPORT_DIR` | `/export` | Writable manual-export volume |
 | `SIDECAR_ADAPTER` | unset | **Required explicitly**: `aura-api`, `manual-export`, or `dry-run` |
 | `SIDECAR_UPLOAD_DELAY_BETWEEN_ASSETS_MS` | `2000` | Sequential upload delay between assets |
 | `SIDECAR_UPLOAD_MAX_ATTEMPTS` | `3` | Attempts per item on retryable failure |
-| `SIDECAR_UPLOAD_RETRY_BACKOFF_MS` | `2000,4000,8000` | Retry backoff schedule in milliseconds |
+| `SIDECAR_UPLOAD_RETRY_BACKOFF_MS` | `2000,4000` | Retry backoff delays in milliseconds per retry; with default max attempts `3` the two reachable waits are `2 s` then `4 s` (configure `max-attempts=4` or a custom list to use a third `8 s` delay) |
 | `SIDECAR_CLEANUP_MIN_SUCCESS_RATIO` | `1.0` | Batch acceptance/cleanup threshold in `[0, 1]`; `0` disables cleanup and requires 100% acceptance |
 | `SIDECAR_PRESENTATION_LANDSCAPE` | `crop` | Aura presentation mode for landscape photos |
 | `SIDECAR_PRESENTATION_PORTRAIT` | `fit` | Aura presentation mode for portrait photos |
@@ -148,7 +151,7 @@ Sidecar defaults (from `aura-sync-sidecar/src/main/resources/application.propert
 | `AURA_AUTH_TOKEN` | unset | Pre-provisioned Aura auth token (required for `aura-api` with login disabled) |
 | `AURA_FRAME_ID` | unset | Target frame ID; must be present in `AURA_FRAME_ALLOWLIST` |
 | `AURA_FRAME_ALLOWLIST` | unset | Mandatory comma-separated allowlist of frame IDs; sidecar refuses missing/non-matching IDs |
-| `AURA_TOKEN_CACHE_FILE` | `<state>/aura-token.json` | Cached token file when login renewal is enabled |
+| `AURA_TOKEN_CACHE_FILE` | `<state>/sidecar/aura-token.json` | Cached token file when login renewal is enabled |
 | `AURA_COGNITO_REGION` | `us-east-1` | Cognito region for S3 upload credentials |
 | `AURA_COGNITO_IDENTITY_POOL_ID` | `us-east-1:b92826c0-8274-43db-abff-136977c13598` | Cognito identity pool for upload credentials |
 | `AURA_S3_BUCKET` | `images.senseapp.co` | Aura image upload bucket |
@@ -174,7 +177,7 @@ to the compose file):
 | Mount | Sidecar | Curator | Contents |
 | --- | --- | --- | --- |
 | `/staging` | read-only | read-write | `manifest.json` and `batches/<batchId>/...` |
-| `/state` | read-write | read-write | `/state/curator/state.json`, `/state/results/<batchId>.json`, `/state/sidecar-state.json`, `/state/aura-token.json` |
+| `/state` | read-write | read-write | `/state/curator/state.json`, `/state/results/<batchId>.json`, `/state/sidecar/state.json`, `/state/sidecar/aura-token.json` |
 | `/export` | read-write | not mounted | `/export/<batchId>/<asset>-<localId>.jpg` and `result.json` for manual export |
 
 The containers run as uid/gid `10001`, so prepare the host directories before the
@@ -207,6 +210,7 @@ AURA_AUTH_TOKEN=replace-with-aura-auth-token
 # Optional site overrides (defaults shown in tables above)
 CURATOR_TIMEZONE=UTC
 CURATOR_DRY_RUN=false
+CURATOR_CLEANUP_POLICY=replace-tracked
 ```
 
 Compose requires `IMMICH_BASE_URL`, `IMMICH_API_KEY` and `SIDECAR_ADAPTER` using
@@ -271,10 +275,14 @@ Wrapper exit codes:
 | `1` | Fatal error: curator error, sidecar fatal/config/validation error, or unexpected exit code |
 
 Wrapper settings: `COMPOSE_FILE` (default `../docker-compose.yml` relative to the
-script), `DOCKER_BIN` (default `docker`), `STAGING_HOST_DIR` (default `./data/staging`
-relative to the compose directory), `STAGING_DIR` (override manifest lookup path),
-and `SIDECAR_COMMAND` / `CURATOR_COMMAND` for tests. All wrapper arguments are
-forwarded to the curator, e.g. `scripts/run-curation.sh --discard-open-batch`.
+script), `DOCKER_BIN` (default `docker`), `STAGING_DIR` (override manifest lookup path),
+and `SIDECAR_COMMAND` / `CURATOR_COMMAND` for tests. `STAGING_HOST_DIR`, `STATE_HOST_DIR`
+and `EXPORT_HOST_DIR` come from the environment or compose's `.env` file next to
+`COMPOSE_FILE`; the wrapper reads `.env` only to locate the staging manifest and never
+exports default host-dir values that would override custom `.env` paths. If neither the
+environment nor `.env` sets a staging dir, it defaults to `./data/staging` relative to the
+compose directory. All wrapper arguments are forwarded to the curator, e.g.
+`scripts/run-curation.sh --discard-open-batch`.
 
 Example Synology Task Scheduler / cron entry (run daily at 06:00 and keep a log):
 
@@ -285,8 +293,10 @@ Example Synology Task Scheduler / cron entry (run daily at 06:00 and keep a log)
 The wrapper tests (`bash scripts/test-run-curation.sh`) cover missing manifests,
 open-batch retry followed by curator exit `3`, new-batch post-sidecar execution,
 same-day/no-new-batch skips, partial/fatal sidecar handling, curator errors, flag
-forwarding, and assert that Compose requires an explicit adapter and mounts staging
-read-only for the sidecar.
+forwarding, custom `.env` host-dir handling without overriding Compose values, and
+assert that Compose requires an explicit adapter and mounts staging read-only for the
+sidecar. `scripts/verify-e2e.sh` runs in CI against the built sidecar jar with synthetic
+fixtures only.
 
 ## Batch lifecycle, results, and retention
 
@@ -296,18 +306,27 @@ read-only for the sidecar.
   `stagedFile` paths.
 - Sidecar results are versioned per-batch files at
   `/state/results/<batchId>.json` (statuses `success`, `partial`, `failed`,
-  `discarded`; item statuses `uploaded`, `skipped`, `failed`). Sidecar tracking state
-  is `/state/sidecar-state.json`.
+  `discarded`; item statuses `uploaded`, `skipped`, `failed`). Results also record
+  `cleanupStatus` (`skipped`, `succeeded`, `failed`) and `cleanupError`; legacy results
+  without those fields parse as `skipped`/null. Sidecar tracking state is
+  `/state/sidecar/state.json`.
 - A missing result for the current manifest, or a `partial`/`failed` result, is an
   open batch. The curator refuses to create a new batch (`3`) until the sidecar
-  succeeds/retries or an operator runs `--discard-open-batch` (which records the
-  batch as discarded in curator state; partial Aura assets remain tracked and are
-  cleaned up when a later batch is accepted).
+  succeeds/retries or an operator runs `--discard-open-batch`. Discard records the
+  batch in curator state and writes/updates its result file as `discarded` (preserving
+  existing items), so the sidecar exits `0` and stops retrying the abandoned manifest
+  even when curation creates no new batch. Partial Aura assets remain tracked and are
+  cleaned up when a later batch is accepted.
 - Curator reconciles confirmed sidecar uploads into curator state/cooldown only for
   items with a `sinkAssetId`; staging alone does not mark uploads confirmed.
 - Cleanup removes only previously tracked Aura assets not in the accepted current
-  batch, and only when the success ratio meets `SIDECAR_CLEANUP_MIN_SUCCESS_RATIO`
-  (`0` disables cleanup). Untracked frame content is never removed.
+  batch, and only when the manifest cleanup policy is `replace-tracked` and the success
+  ratio meets `SIDECAR_CLEANUP_MIN_SUCCESS_RATIO` (`0` disables cleanup). Untracked
+  frame content is never removed. Batch status is based on upload acceptance only: a
+  cleanup failure keeps an accepted batch `success` (exit `0`) while recording
+  `cleanupStatus=failed` and `cleanupError`, logging the failure, and retaining
+  unremoved tracking records so the next sidecar run retries cleanup without
+  re-uploading and updates the result.
 - Old batch directories under `/staging/batches` are pruned only after the current
   batch has a successful sidecar result; `CURATOR_STAGING_RETENTION` defaults to
   keeping the last successful batch (`1`), while open/partial batches remain for
@@ -320,14 +339,15 @@ Exit codes:
 | Component | `0` | `1` | `2` | `3` |
 | --- | --- | --- | --- | --- |
 | Curator | Completed (new batch or skip/no-selection/dry-run) | Error | — | Skipped because a batch is open |
-| Sidecar | Success or skipped (already successful batch) | Fatal/config/validation error (or failed result) | Partial upload (open batch remains) | — |
+| Sidecar | Success or skipped (already successful/discarded batch; cleanup failure stays `0` on an accepted batch) | Fatal/config/validation error (or failed result) | Partial upload (open batch remains) | — |
 | Wrapper | Success or expected skip | Fatal error | Partial upload | — |
 
 ## Aura API status
 
 The Aura API adapter is implemented behind `UploadPort` from unofficial community
-observations. The manual spike against a real frame is still pending human
-execution; do not treat private API behavior as live-verified. See
+observations as a provisional, live-gated implementation. The manual spike against a
+real frame is still pending human execution; do not treat private API behavior as
+live-verified, and validate with the manual spike before relying on live uploads. See
 [docs/spikes/aura-spike-runbook.md](docs/spikes/aura-spike-runbook.md) and
 [docs/spikes/aura-spike-results.md](docs/spikes/aura-spike-results.md). Automated
 tests and `scripts/verify-e2e.sh` use fakes/fixtures only and make no live Aura,

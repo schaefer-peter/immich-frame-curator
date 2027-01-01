@@ -152,8 +152,13 @@ run_sidecar "$TMP_ROOT/dry-run.log" "dry-run" "$DRY_BASE/staging" "$DRY_BASE/sta
 assert_rc 0 "dry-run"
 assert_file "$DRY_BASE/state/results/e2e-dry-run-batch.json" "dry-run wrote per-batch result"
 assert_json_status_success "$DRY_BASE/state/results/e2e-dry-run-batch.json" "dry-run result status success"
-assert_file "$DRY_BASE/state/sidecar-state.json" "dry-run wrote sidecar state"
-if grep -Fq '"lastBatchId"' "$DRY_BASE/state/sidecar-state.json" && grep -Fq 'e2e-dry-run-batch' "$DRY_BASE/state/sidecar-state.json"; then
+assert_file "$DRY_BASE/state/sidecar/state.json" "dry-run wrote sidecar state"
+if [[ -e "$DRY_BASE/state/sidecar-state.json" || -e "$DRY_BASE/state/aura-token.json" ]]; then
+  fail "sidecar state must live under /state/sidecar, not the /state root"
+else
+  pass "dry-run wrote no sidecar state or token cache at /state root"
+fi
+if grep -Fq '"lastBatchId"' "$DRY_BASE/state/sidecar/state.json" && grep -Fq 'e2e-dry-run-batch' "$DRY_BASE/state/sidecar/state.json"; then
   pass "dry-run state records batch id"
 else
   fail "dry-run state does not record batch id"
@@ -171,7 +176,7 @@ run_sidecar "$TMP_ROOT/manual-export.log" "manual-export" "$MANUAL_BASE/staging"
 assert_rc 0 "manual-export"
 assert_file "$MANUAL_BASE/state/results/e2e-manual-export-batch.json" "manual-export wrote per-batch result"
 assert_json_status_success "$MANUAL_BASE/state/results/e2e-manual-export-batch.json" "manual-export result status success"
-assert_file "$MANUAL_BASE/state/sidecar-state.json" "manual-export wrote sidecar state"
+assert_file "$MANUAL_BASE/state/sidecar/state.json" "manual-export wrote sidecar state"
 EXPORT_BATCH_DIR="$MANUAL_BASE/export/e2e-manual-export-batch"
 assert_file "$EXPORT_BATCH_DIR/result.json" "manual-export wrote export result"
 if grep -Fq 'e2e-manual-export-batch' "$EXPORT_BATCH_DIR/result.json"; then

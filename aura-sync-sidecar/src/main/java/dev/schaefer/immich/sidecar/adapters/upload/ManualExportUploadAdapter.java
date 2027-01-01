@@ -1,6 +1,7 @@
 package dev.schaefer.immich.sidecar.adapters.upload;
 
-import dev.schaefer.immich.sidecar.adapters.fs.AtomicFiles;
+import dev.schaefer.immich.manifest.AtomicFiles;
+import dev.schaefer.immich.sidecar.domain.ErrorMessages;
 import dev.schaefer.immich.sidecar.domain.PreparedImage;
 import dev.schaefer.immich.sidecar.ports.CleanupOutcome;
 import dev.schaefer.immich.sidecar.ports.CleanupRequest;
@@ -92,7 +93,7 @@ public final class ManualExportUploadAdapter implements UploadPort {
             AtomicFiles.writeJson(resultFile, result, objectMapper);
             return UploadOutcome.uploaded(null);
         } catch (IOException | RuntimeException failure) {
-            return UploadOutcome.failed("Manual export failed: " + errorMessage(failure));
+            return UploadOutcome.failed("Manual export failed: " + ErrorMessages.message(failure));
         }
     }
 
@@ -162,11 +163,6 @@ public final class ManualExportUploadAdapter implements UploadPort {
         } catch (NoSuchAlgorithmException failure) {
             throw new IllegalStateException("SHA-256 is unavailable", failure);
         }
-    }
-
-    private static String errorMessage(Exception failure) {
-        String message = failure.getMessage();
-        return message == null || message.isBlank() ? failure.getClass().getSimpleName() : message;
     }
 
     public record ManualExportResult(

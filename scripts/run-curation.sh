@@ -16,8 +16,10 @@
 #   DOCKER_BIN         docker executable (default: docker)
 #   SIDECAR_COMMAND    executable replacing `docker compose ... run sidecar`
 #   CURATOR_COMMAND    executable replacing `docker compose ... run curator`
-#   STAGING_HOST_DIR   host staging bind-mount dir (default: ./data/staging relative to compose)
-#   STAGING_DIR        host staging dir read for manifest.json (default derived from STAGING_HOST_DIR)
+#   STAGING_HOST_DIR   host staging bind-mount dir (environment or compose .env; default ./data/staging)
+#   STAGING_DIR        host staging dir read for manifest.json (default derived from effective STAGING_HOST_DIR)
+#   .env values next to COMPOSE_FILE are honored for STAGING_HOST_DIR; the wrapper never exports
+#   default STAGING/STATE/EXPORT host dirs that would override compose's .env
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,10 +32,29 @@ else
   COMPOSE_DIR="$(cd "$(dirname "$COMPOSE_FILE")" 2>/dev/null && pwd || pwd)"
 fi
 
-STAGING_HOST_DIR="${STAGING_HOST_DIR:-./data/staging}"
-STATE_HOST_DIR="${STATE_HOST_DIR:-./data/state}"
-EXPORT_HOST_DIR="${EXPORT_HOST_DIR:-./data/export}"
-export STAGING_HOST_DIR STATE_HOST_DIR EXPORT_HOST_DIR
+dotenv_value() {
+  local file="$1" key="$2"
+  if [[ ! -f "$file" ]]; then
+    return 0
+  fi
+  local line
+  line="$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=" "$file" | tail -n 1 || true)"
+  if [[ -z "$line" ]]; then
+    return 0
+  fi
+  local value="${line#*=}"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  if [[ "$value" =~ ^\".*\"$ ]]; then
+    value="${value:1:${#value}-2}"
+  elif [[ "$value" =~ ^\'.*\'$ ]]; then
+    value="${value:1:${#value}-2}"
+  else
+    value="${value%%[[:space:]]#*}"
+    value="${value%"${value##*[![:space:]]}"}"
+  fi
+  printf '%s\n' "$value"
+}
 
 resolve_host_path() {
   local raw="${1#./}"
@@ -43,6 +64,10 @@ resolve_host_path() {
   esac
 }
 
+if [[ -z "${STAGING_HOST_DIR:-}" ]]; then
+  STAGING_HOST_DIR="$(dotenv_value "$COMPOSE_DIR/.env" STAGING_HOST_DIR || true)"
+fi
+STAGING_HOST_DIR="${STAGING_HOST_DIR:-./data/staging}"
 STAGING_DIR="${STAGING_DIR:-$(resolve_host_path "$STAGING_HOST_DIR")}"
 MANIFEST_FILE="$STAGING_DIR/manifest.json"
 

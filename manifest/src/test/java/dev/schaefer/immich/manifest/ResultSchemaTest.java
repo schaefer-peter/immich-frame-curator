@@ -1,6 +1,7 @@
 package dev.schaefer.immich.manifest;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -127,5 +128,60 @@ class ResultSchemaTest {
                 BatchResult.class);
         assertEquals(BatchStatus.DISCARDED, parsed.status());
         assertTrue(parsed.items().isEmpty());
+    }
+
+    @Test
+    void cleanupOutcomeFieldsRoundTripWithCanonicalValues() {
+        for (CleanupStatus status : CleanupStatus.values()) {
+            String json = objectMapper.writeValueAsString(status);
+            assertEquals("\"" + status.value() + "\"", json);
+            assertEquals(status, CleanupStatus.fromValue(status.value()));
+        }
+        assertEquals(
+                List.of("skipped", "succeeded", "failed"),
+                java.util.Arrays.stream(CleanupStatus.values()).map(CleanupStatus::value).toList());
+
+        BatchResult result = new BatchResult(
+                BatchResult.CURRENT_SCHEMA_VERSION,
+                "batch-1",
+                BatchStatus.SUCCESS,
+                STARTED_AT,
+                FINISHED_AT,
+                List.of(),
+                CleanupStatus.FAILED,
+                "remove_asset failed for sink-old");
+        String json = objectMapper.writeValueAsString(result);
+        JsonNode root = objectMapper.readTree(json);
+
+        assertEquals("failed", root.get("cleanupStatus").asString());
+        assertEquals("remove_asset failed for sink-old", root.get("cleanupError").asString());
+        assertEquals(result, objectMapper.readValue(json, BatchResult.class));
+    }
+
+    @Test
+    void legacyResultWithoutCleanupFieldsParsesWithSkippedCleanupStatus() {
+        BatchResult parsed = objectMapper.readValue(
+                """
+                {
+                  "schemaVersion": 1,
+                  "batchId": "batch-old",
+                  "status": "success",
+                  "startedAt": "2026-12-22T12:00:00Z",
+                  "finishedAt": "2026-12-22T12:05:00Z",
+                  "items": []
+                }
+                """,
+                BatchResult.class);
+
+        assertEquals(BatchStatus.SUCCESS, parsed.status());
+        assertEquals(CleanupStatus.SKIPPED, parsed.cleanupStatus());
+        assertNull(parsed.cleanupError());
+        assertEquals(new BatchResult(
+                BatchResult.CURRENT_SCHEMA_VERSION,
+                "batch-old",
+                BatchStatus.SUCCESS,
+                STARTED_AT,
+                FINISHED_AT,
+                List.of()), parsed);
     }
 }

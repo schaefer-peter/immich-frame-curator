@@ -1,5 +1,6 @@
 package dev.schaefer.immich.sidecar.adapters.upload.aura;
 
+import dev.schaefer.immich.sidecar.domain.ErrorMessages;
 import java.io.IOException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -51,15 +52,10 @@ public final class JdkAuraHttpClient implements AuraHttpClient {
             String body = response.body() == null ? "" : response.body();
             return new AuraHttpResponse(response.statusCode(), body, headers);
         } catch (IOException failure) {
-            throw new AuraApiException("Aura API HTTP transport error: " + safeMessage(failure));
+            throw new AuraApiException("Aura API HTTP transport error: " + ErrorMessages.message(failure));
         } catch (InterruptedException failure) {
             Thread.currentThread().interrupt();
             throw new AuraApiException("Aura API HTTP request was interrupted");
         }
-    }
-
-    private static String safeMessage(Exception failure) {
-        String message = failure.getMessage();
-        return message == null || message.isBlank() ? failure.getClass().getSimpleName() : message;
     }
 }

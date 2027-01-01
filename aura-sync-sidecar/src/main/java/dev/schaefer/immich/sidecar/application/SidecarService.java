@@ -4,11 +4,14 @@ import dev.schaefer.immich.manifest.BatchResult;
 import dev.schaefer.immich.manifest.BatchResultItem;
 import dev.schaefer.immich.manifest.BatchStatus;
 import dev.schaefer.immich.manifest.CleanupPolicy;
+import dev.schaefer.immich.manifest.CleanupStatus;
 import dev.schaefer.immich.manifest.ItemStatus;
 import dev.schaefer.immich.manifest.Manifest;
 import dev.schaefer.immich.manifest.ManifestItem;
 import dev.schaefer.immich.manifest.ManifestReader;
+import dev.schaefer.immich.manifest.StagedFiles;
 import dev.schaefer.immich.sidecar.config.SidecarConfig;
+import dev.schaefer.immich.sidecar.domain.ErrorMessages;
 import dev.schaefer.immich.sidecar.domain.LocalIdentifiers;
 import dev.schaefer.immich.sidecar.domain.PreparedImage;
 import dev.schaefer.immich.sidecar.domain.SidecarState;
@@ -36,9 +39,12 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import org.jboss.logging.Logger;
 
 @ApplicationScoped
 public class SidecarService {
+
+    private static final Logger LOG = Logger.getLogger(SidecarService.class);
 
     private final ManifestReader manifestReader;
     private final SidecarStateStore stateStore;
@@ -166,8 +172,11 @@ public class SidecarService {
         Objects.requireNonNull(uploadPort, "uploadPort");
         SidecarRunSettings settings = resolveSettings();
         Manifest manifest = manifestReader.readAndValidate(stagingDir);
+        if (manifest.items().isEmpty()) {
+            throw new IllegalArgumentException("Manifest items must not be empty");
+        }
         Optional<BatchResult> existing = resultStore.find(manifest.batchId());
-        if (existing.isPresent() && existing.get().status() == BatchStatus.SUCCESS) {
+        if (existing.isPresent() && shouldSkipExisting(existing.get())) {
             return new SidecarRunResult(existing.get(), true);
         }
 
@@ -199,7 +208,7 @@ public class SidecarService {
                                     ? localIdentifier
                                     : previous.localIdentifier();
                     Instant uploadedAt = previous.finishedAt() == null ? startedAt : previous.finishedAt();
-                    newlyTracked.add(new TrackedAsset(
+                    newlyTracked.add(trackedAsset(
                             manifest.batchId(),
                             item.assetId(),
                             trackedLocalIdentifier,
@@ -234,7 +243,7 @@ public class SidecarService {
                 outcome = new UploadOutcome(
                         ItemStatus.FAILED,
                         null,
-                        "Image preparation failed: " + errorMessage(preparationFailure),
+                        "Image preparation failed: " + ErrorMessages.message(preparationFailure),
                         0);
             } else {
                 UploadRequest request =
@@ -252,7 +261,7 @@ public class SidecarService {
                             throw new IllegalStateException("Upload adapter returned a null outcome");
                         }
                     } catch (RuntimeException failure) {
-                        outcome = UploadOutcome.failed(errorMessage(failure));
+                        outcome = UploadOutcome.failed(ErrorMessages.message(failure));
                     }
                     if (outcome.status() != ItemStatus.FAILED
                             || !outcome.retryable()
@@ -278,7 +287,7 @@ public class SidecarService {
             if ((outcome.status() == ItemStatus.UPLOADED || outcome.status() == ItemStatus.SKIPPED)
                     && outcome.sinkAssetId() != null
                     && !outcome.sinkAssetId().isBlank()) {
-                newlyTracked.add(new TrackedAsset(
+                newlyTracked.add(trackedAsset(
                         manifest.batchId(),
                         item.assetId(),
                         localIdentifier,
@@ -308,11 +317,11 @@ public class SidecarService {
             }
         }
         Set<String> removedSinkAssetIds = new LinkedHashSet<>();
-        boolean cleanupFailed = false;
+        CleanupStatus cleanupStatus = CleanupStatus.SKIPPED;
+        String cleanupError = null;
         boolean cleanupEligible = manifest.cleanupPolicy() == CleanupPolicy.REPLACE_TRACKED
                 && accepted
-                && settings.minSuccessRatio() > 0.0
-                && successRate >= settings.minSuccessRatio();
+                && settings.minSuccessRatio() > 0.0;
         if (cleanupEligible) {
             Set<String> cleanupTargets = new LinkedHashSet<>();
             for (TrackedAsset tracked : currentState.trackedAssets()) {
@@ -333,20 +342,24 @@ public class SidecarService {
                     }
                 } catch (RuntimeException failure) {
                     cleanupOutcome = CleanupOutcome.failure(
-                            errorMessage(failure), Set.of(), cleanupTargets);
+                            ErrorMessages.message(failure), Set.of(), cleanupTargets);
                 }
                 for (String removed : cleanupOutcome.removedSinkAssetIds()) {
                     if (cleanupTargets.contains(removed)) {
                         removedSinkAssetIds.add(removed);
                     }
                 }
-                if (!cleanupOutcome.success()) {
-                    cleanupFailed = true;
+                if (cleanupOutcome.success()) {
+                    cleanupStatus = CleanupStatus.SUCCEEDED;
+                } else {
+                    cleanupStatus = CleanupStatus.FAILED;
+                    cleanupError = cleanupErrorMessage(cleanupOutcome);
+                    LOG.warnf(
+                            "Cleanup failed for batch %s: %s; retaining unremoved tracked assets for retry",
+                            manifest.batchId(),
+                            cleanupError);
                 }
             }
-        }
-        if (cleanupFailed) {
-            batchStatus = BatchStatus.PARTIAL;
         }
 
         Instant finishedAt = clock.instant();
@@ -356,7 +369,9 @@ public class SidecarService {
                 batchStatus,
                 startedAt,
                 finishedAt,
-                items);
+                items,
+                cleanupStatus,
+                cleanupError);
         List<TrackedAsset> retainedTracked = currentState.trackedAssets().stream()
                 .filter(tracked -> tracked.sinkAssetId() == null
                         || !removedSinkAssetIds.contains(tracked.sinkAssetId()))
@@ -372,6 +387,31 @@ public class SidecarService {
         return new SidecarRunResult(result, false);
     }
 
+    private static boolean shouldSkipExisting(BatchResult existing) {
+        if (existing.status() == BatchStatus.DISCARDED) {
+            return true;
+        }
+        if (existing.status() == BatchStatus.SUCCESS) {
+            return existing.cleanupStatus() != CleanupStatus.FAILED;
+        }
+        return false;
+    }
+
+    private static String cleanupErrorMessage(CleanupOutcome outcome) {
+        String error = outcome.error();
+        if (error == null || error.isBlank()) {
+            error = "Cleanup failed";
+        }
+        List<String> failedIds = outcome.failedSinkAssetIds().stream()
+                .filter(id -> id != null && !id.isBlank())
+                .sorted()
+                .toList();
+        if (!failedIds.isEmpty()) {
+            return error + " (failed sink asset IDs: " + String.join(", ", failedIds) + ")";
+        }
+        return error;
+    }
+
     private SidecarRunSettings resolveSettings() {
         if (explicitSettings != null) {
             return explicitSettings;
@@ -380,12 +420,7 @@ public class SidecarService {
     }
 
     private PreparedImage prepareStagedImage(Path stagingDir, ManifestItem item) {
-        Path base = stagingDir.toAbsolutePath().normalize();
-        Path stagedPath = base.resolve(item.stagedFile()).normalize();
-        if (!stagedPath.startsWith(base)) {
-            throw new IllegalArgumentException(
-                    "Manifest item stagedFile resolves outside staging directory: " + item.stagedFile());
-        }
+        Path stagedPath = StagedFiles.resolveExistingFile(stagingDir, item.stagedFile());
         byte[] originalBytes;
         try {
             originalBytes = Files.readAllBytes(stagedPath);
@@ -393,6 +428,15 @@ public class SidecarService {
             throw new UncheckedIOException("Failed to read staged file: " + stagedPath, failure);
         }
         return imagePreparer.prepare(originalBytes);
+    }
+
+    private static TrackedAsset trackedAsset(
+            String batchId,
+            String assetId,
+            String localIdentifier,
+            String sinkAssetId,
+            Instant uploadedAt) {
+        return new TrackedAsset(batchId, assetId, localIdentifier, sinkAssetId, uploadedAt);
     }
 
     private static List<TrackedAsset> mergeTracked(
@@ -419,10 +463,5 @@ public class SidecarService {
             return asset.localIdentifier();
         }
         return asset.batchId() + ":" + asset.assetId();
-    }
-
-    private static String errorMessage(RuntimeException failure) {
-        String message = failure.getMessage();
-        return message == null || message.isBlank() ? failure.getClass().getSimpleName() : message;
     }
 }

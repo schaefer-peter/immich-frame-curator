@@ -13,7 +13,7 @@ public record SidecarRunSettings(
 
     public static final long DEFAULT_DELAY_BETWEEN_ASSETS_MS = 2000;
     public static final int DEFAULT_MAX_ATTEMPTS = 3;
-    public static final List<Long> DEFAULT_RETRY_BACKOFF_MS = List.of(2000L, 4000L, 8000L);
+    public static final List<Long> DEFAULT_RETRY_BACKOFF_MS = List.of(2000L, 4000L);
     public static final double DEFAULT_MIN_SUCCESS_RATIO = 1.0;
 
     public SidecarRunSettings {

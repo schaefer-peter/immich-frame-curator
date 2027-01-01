@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 class ManifestWriterReaderTest {
 
@@ -83,7 +84,7 @@ class ManifestWriterReaderTest {
     }
 
     @Test
-    void readerDefaultsCleanupPolicyToReplaceTrackedWhenFieldIsMissing() throws IOException {
+    void readerRejectsMissingCleanupPolicy() throws IOException {
         Path stagedFile = stagingDir.resolve("winter.jpg");
         Files.writeString(stagedFile, "image-bytes");
         String sha256 = ManifestWriter.sha256Hex(stagedFile);
@@ -109,9 +110,7 @@ class ManifestWriterReaderTest {
                 """.formatted(sha256);
         Files.writeString(stagingDir.resolve("manifest.json"), json);
 
-        Manifest manifest = reader.readAndValidate(stagingDir);
-
-        assertEquals(CleanupPolicy.REPLACE_TRACKED, manifest.cleanupPolicy());
+        assertThrows(IllegalArgumentException.class, () -> reader.readAndValidate(stagingDir));
     }
 
     @Test
@@ -252,6 +251,168 @@ class ManifestWriterReaderTest {
 
             assertThrows(IllegalArgumentException.class, () -> reader.readAndValidate(stagingDir));
         }
+    }
+
+    @Test
+    void readerRejectsEmptyItems() throws IOException {
+        writeManifestDirectly(new Manifest(
+                Manifest.CURRENT_SCHEMA_VERSION,
+                "batch-1",
+                GENERATED_AT,
+                Manifest.SINK_ID,
+                false,
+                new ManifestWindow(REFERENCE_DATE, 14, 14),
+                CleanupPolicy.REPLACE_TRACKED,
+                List.of()));
+
+        IllegalArgumentException failure =
+                assertThrows(IllegalArgumentException.class, () -> reader.readAndValidate(stagingDir));
+        assertTrue(failure.getMessage().contains("items"), failure.getMessage());
+    }
+
+    @Test
+    void writerRejectsEmptyItems() {
+        Manifest manifest = new Manifest(
+                Manifest.CURRENT_SCHEMA_VERSION,
+                "batch-1",
+                GENERATED_AT,
+                Manifest.SINK_ID,
+                false,
+                new ManifestWindow(REFERENCE_DATE, 14, 14),
+                CleanupPolicy.REPLACE_TRACKED,
+                List.of());
+
+        assertThrows(IllegalArgumentException.class, () -> writer.write(stagingDir, manifest));
+        assertFalse(Files.exists(stagingDir.resolve("manifest.json")));
+    }
+
+    @Test
+    void readerRejectsUnsafeBatchIds() throws IOException {
+        Path stagedFile = stagingDir.resolve("winter.jpg");
+        Files.writeString(stagedFile, "image-bytes");
+        String sha256 = ManifestWriter.sha256Hex(stagedFile);
+        for (String batchId : List.of("../escape", "a/b", "a\\b", "..", ".hidden", "batch 1")) {
+            writeManifestDirectly(new Manifest(
+                    Manifest.CURRENT_SCHEMA_VERSION,
+                    batchId,
+                    GENERATED_AT,
+                    Manifest.SINK_ID,
+                    false,
+                    new ManifestWindow(REFERENCE_DATE, 14, 14),
+                    CleanupPolicy.REPLACE_TRACKED,
+                    List.of(new ManifestItem(
+                            "asset-1",
+                            "winter.jpg",
+                            "winter.jpg",
+                            sha256,
+                            CAPTURED_AT,
+                            CAPTURE_DATE,
+                            4000,
+                            3000))));
+
+            IllegalArgumentException failure =
+                    assertThrows(IllegalArgumentException.class, () -> reader.readAndValidate(stagingDir), batchId);
+            assertTrue(failure.getMessage().contains("batchId"), failure.getMessage());
+        }
+    }
+
+    @Test
+    void readerRejectsMissingRequiredManifestFields() throws IOException {
+        Path stagedFile = stagingDir.resolve("winter.jpg");
+        Files.writeString(stagedFile, "image-bytes");
+        String sha256 = ManifestWriter.sha256Hex(stagedFile);
+        for (String field : List.of("generatedAt", "window", "cleanupPolicy", "dryRun")) {
+            ObjectNode root = validManifestNode("winter.jpg", sha256);
+            root.remove(field);
+            writeNode(root);
+
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> reader.readAndValidate(stagingDir),
+                    "missing " + field);
+        }
+
+        ObjectNode windowWithoutReference = validManifestNode("winter.jpg", sha256);
+        ((ObjectNode) windowWithoutReference.get("window")).remove("referenceDate");
+        writeNode(windowWithoutReference);
+        assertThrows(IllegalArgumentException.class, () -> reader.readAndValidate(stagingDir));
+    }
+
+    @Test
+    void readerRejectsMissingOrInvalidRequiredItemFields() throws IOException {
+        Path stagedFile = stagingDir.resolve("winter.jpg");
+        Files.writeString(stagedFile, "image-bytes");
+        String sha256 = ManifestWriter.sha256Hex(stagedFile);
+
+        for (String field : List.of("assetId", "fileName", "stagedFile", "sha256", "capturedAt", "captureDate")) {
+            ObjectNode root = validManifestNode("winter.jpg", sha256);
+            ((ObjectNode) root.get("items").get(0)).remove(field);
+            writeNode(root);
+
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> reader.readAndValidate(stagingDir),
+                    "missing " + field);
+        }
+
+        for (String field : List.of("width", "height")) {
+            for (Integer invalid : java.util.Arrays.asList(null, 0, -10)) {
+                ObjectNode root = validManifestNode("winter.jpg", sha256);
+                ObjectNode item = (ObjectNode) root.get("items").get(0);
+                if (invalid == null) {
+                    item.putNull(field);
+                } else {
+                    item.put(field, invalid);
+                }
+                writeNode(root);
+
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> reader.readAndValidate(stagingDir),
+                        field + "=" + invalid);
+            }
+        }
+
+        for (String invalidHash : List.of("not-hex", "deadbeef", "zz".repeat(32))) {
+            ObjectNode root = validManifestNode("winter.jpg", sha256);
+            ((ObjectNode) root.get("items").get(0)).put("sha256", invalidHash);
+            writeNode(root);
+
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> reader.readAndValidate(stagingDir),
+                    "sha256 " + invalidHash);
+        }
+
+        ObjectNode blankAssetId = validManifestNode("winter.jpg", sha256);
+        ((ObjectNode) blankAssetId.get("items").get(0)).put("assetId", "   ");
+        writeNode(blankAssetId);
+        assertThrows(IllegalArgumentException.class, () -> reader.readAndValidate(stagingDir));
+    }
+
+    @Test
+    void readerRejectsSymlinkEscapingStagingDirectory() throws IOException {
+        Path outsideFile = stagingDir.resolveSibling("outside.jpg");
+        Files.writeString(outsideFile, "outside-bytes");
+        Path link = stagingDir.resolve("link.jpg");
+        Files.createSymbolicLink(link, outsideFile);
+        String sha256 = ManifestWriter.sha256Hex(outsideFile);
+        writeManifestDirectly(manifest(
+                "link.jpg", sha256, false, Manifest.CURRENT_SCHEMA_VERSION, CleanupPolicy.REPLACE_TRACKED));
+
+        IllegalArgumentException failure =
+                assertThrows(IllegalArgumentException.class, () -> reader.readAndValidate(stagingDir));
+        assertTrue(failure.getMessage().contains("staging"), failure.getMessage());
+    }
+
+    private ObjectNode validManifestNode(String stagedFile, String sha256) throws IOException {
+        return (ObjectNode) objectMapper.readTree(objectMapper.writeValueAsString(manifest(
+                stagedFile, sha256, false, Manifest.CURRENT_SCHEMA_VERSION, CleanupPolicy.REPLACE_TRACKED)));
+    }
+
+    private void writeNode(ObjectNode root) throws IOException {
+        Files.createDirectories(stagingDir);
+        objectMapper.writerWithDefaultPrettyPrinter().writeValue(stagingDir.resolve("manifest.json").toFile(), root);
     }
 
     private void writeManifestDirectly(Manifest manifest) {

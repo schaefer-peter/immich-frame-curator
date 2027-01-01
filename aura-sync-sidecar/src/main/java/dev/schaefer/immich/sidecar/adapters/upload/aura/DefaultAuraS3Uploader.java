@@ -67,7 +67,7 @@ public final class DefaultAuraS3Uploader implements AuraS3Uploader {
                 "AWSCognitoIdentityService.GetId",
                 Map.of("IdentityPoolId", request.identityPoolId()),
                 "Cognito GetId");
-        String identityId = text(identityResponse, "IdentityId");
+        String identityId = AuraJson.textValue(identityResponse, "IdentityId");
         if (identityId == null) {
             throw new AuraApiException("Cognito GetId response did not include an identity ID");
         }
@@ -80,9 +80,9 @@ public final class DefaultAuraS3Uploader implements AuraS3Uploader {
         if (credentials == null || !credentials.isObject()) {
             throw new AuraApiException("Cognito response did not include temporary credentials");
         }
-        String accessKey = text(credentials, "AccessKeyId");
-        String secretKey = text(credentials, "SecretKey");
-        String sessionToken = text(credentials, "SessionToken");
+        String accessKey = AuraJson.textValue(credentials, "AccessKeyId");
+        String secretKey = AuraJson.textValue(credentials, "SecretKey");
+        String sessionToken = AuraJson.textValue(credentials, "SessionToken");
         if (accessKey == null || secretKey == null || sessionToken == null) {
             throw new AuraApiException("Cognito temporary credentials are incomplete");
         }
@@ -104,7 +104,7 @@ public final class DefaultAuraS3Uploader implements AuraS3Uploader {
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 throw new AuraApiException(
                         operation + " failed with HTTP " + response.statusCode(),
-                        isRetryableStatus(response.statusCode()));
+                        AuraHttpStatuses.isRetryable(response.statusCode()));
             }
             String responseBody = response.body();
             if (responseBody == null || responseBody.isBlank()) {
@@ -181,7 +181,7 @@ public final class DefaultAuraS3Uploader implements AuraS3Uploader {
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 throw new AuraApiException(
                         "S3 PutObject failed with HTTP " + response.statusCode(),
-                        isRetryableStatus(response.statusCode()));
+                        AuraHttpStatuses.isRetryable(response.statusCode()));
             }
             String etag = response.headers().firstValue("etag").orElse(null);
             return new AuraS3UploadResult(request.key(), etag);
@@ -191,10 +191,6 @@ public final class DefaultAuraS3Uploader implements AuraS3Uploader {
             Thread.currentThread().interrupt();
             throw new AuraApiException("S3 PutObject was interrupted");
         }
-    }
-
-    private static boolean isRetryableStatus(int statusCode) {
-        return statusCode == 429 || (statusCode >= 500 && statusCode <= 599);
     }
 
     private static byte[] signingKey(String secretKey, String date, String region) {
@@ -245,17 +241,6 @@ public final class DefaultAuraS3Uploader implements AuraS3Uploader {
             }
         }
         return encoded.toString();
-    }
-
-    private static String text(JsonNode node, String field) {
-        if (node == null || !node.isObject()) {
-            return null;
-        }
-        JsonNode value = node.get(field);
-        if (value == null || !value.isString() || value.asString().isBlank()) {
-            return null;
-        }
-        return value.asString();
     }
 
     private static final class Credentials {

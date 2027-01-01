@@ -106,8 +106,20 @@ jobs:
       - name: Check out
         uses: actions/checkout@v7
 
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
       - name: Check shell scripts
         run: bash -n scripts/run-curation.sh scripts/test-run-curation.sh scripts/verify-e2e.sh
 
       - name: Run cron wrapper tests
         run: bash scripts/test-run-curation.sh
+
+      - name: Run sidecar end-to-end verification
+        run: bash scripts/verify-e2e.sh

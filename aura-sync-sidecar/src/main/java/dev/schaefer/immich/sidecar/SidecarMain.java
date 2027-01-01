@@ -78,6 +78,10 @@ public class SidecarMain implements QuarkusApplication {
         out.println("Batch: " + runResult.result().batchId());
         out.println("Skipped: " + runResult.skipped());
         out.println("Status: " + runResult.result().status().value());
+        out.println("Cleanup: " + runResult.result().cleanupStatus().value());
+        if (runResult.result().cleanupError() != null) {
+            out.println("Cleanup error: " + runResult.result().cleanupError());
+        }
         out.printf(
                 "Items: %d (uploaded=%d, skipped=%d, failed=%d)%n",
                 runResult.result().items().size(),

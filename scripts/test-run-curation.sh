@@ -273,6 +273,67 @@ test_curator_flags_are_forwarded() {
   assert_calls $'sidecar 1\ncurator --discard-open-batch'
 }
 
+test_wrapper_honors_custom_dotenv_host_dirs() {
+  local project="$CASE_DIR/project"
+  mkdir -p "$project/custom-staging" "$project/custom-state" "$project/custom-export"
+  cp "$COMPOSE_FILE" "$project/docker-compose.yml"
+  cat >"$project/.env" <<'EOF'
+STAGING_HOST_DIR=./custom-staging
+STATE_HOST_DIR=./custom-state
+EXPORT_HOST_DIR=./custom-export
+EOF
+  unset STAGING_DIR STAGING_HOST_DIR STATE_HOST_DIR EXPORT_HOST_DIR
+  export COMPOSE_FILE="$project/docker-compose.yml"
+  export FAKE_STAGING_DIR="$project/custom-staging"
+  seed_manifest "aura-custom-open"
+  export FAKE_SIDECAR_EXIT_1=0
+  export FAKE_CURATOR_BATCH_ID="aura-custom-new"
+  export FAKE_CURATOR_EXIT=0
+  export FAKE_SIDECAR_EXIT_2=0
+  run_wrapper
+  assert_rc 0
+  assert_calls $'sidecar 1\ncurator\nsidecar 2'
+  assert_log_contains "manifest found at $project/custom-staging/manifest.json"
+  assert_log_contains "curator created new batch aura-custom-new; running sidecar"
+}
+
+test_wrapper_does_not_export_default_host_dirs_to_compose() {
+  local project="$CASE_DIR/project"
+  mkdir -p "$project/custom-staging"
+  cp "$COMPOSE_FILE" "$project/docker-compose.yml"
+  cat >"$project/.env" <<'EOF'
+STAGING_HOST_DIR=./custom-staging
+STATE_HOST_DIR=./custom-state
+EXPORT_HOST_DIR=./custom-export
+EOF
+  unset STAGING_DIR STAGING_HOST_DIR STATE_HOST_DIR EXPORT_HOST_DIR SIDECAR_COMMAND CURATOR_COMMAND
+  export COMPOSE_FILE="$project/docker-compose.yml"
+  local fake_docker="$CASE_DIR/fake-docker"
+  cat >"$fake_docker" <<'EOF'
+#!/usr/bin/env bash
+set -u
+{
+  printf 'STAGING_HOST_DIR=%s\n' "${STAGING_HOST_DIR-<unset>}"
+  printf 'STATE_HOST_DIR=%s\n' "${STATE_HOST_DIR-<unset>}"
+  printf 'EXPORT_HOST_DIR=%s\n' "${EXPORT_HOST_DIR-<unset>}"
+} >>"$FAKE_TMP/docker-env.log"
+exit 0
+EOF
+  chmod +x "$fake_docker"
+  export DOCKER_BIN="$fake_docker"
+  run_wrapper
+  assert_rc 0
+  if ! grep -Fqx 'STAGING_HOST_DIR=<unset>' "$FAKE_TMP/docker-env.log"; then
+    fail "wrapper exported default STAGING_HOST_DIR over compose .env"
+  fi
+  if ! grep -Fqx 'STATE_HOST_DIR=<unset>' "$FAKE_TMP/docker-env.log"; then
+    fail "wrapper exported default STATE_HOST_DIR over compose .env"
+  fi
+  if ! grep -Fqx 'EXPORT_HOST_DIR=<unset>' "$FAKE_TMP/docker-env.log"; then
+    fail "wrapper exported default EXPORT_HOST_DIR over compose .env"
+  fi
+}
+
 test_compose_requires_explicit_adapter_and_sidecar_read_only_staging() {
   if ! grep -Fq 'SIDECAR_ADAPTER: "${SIDECAR_ADAPTER:?' "$COMPOSE_FILE"; then
     fail "compose must require SIDECAR_ADAPTER explicitly with \${VAR:?...}"
@@ -307,6 +368,8 @@ run_test curator_error_returns_1_without_post_sidecar test_curator_error_returns
 run_test unexpected_sidecar_exit_is_fatal test_unexpected_sidecar_exit_is_fatal
 run_test curator_flags_are_forwarded test_curator_flags_are_forwarded
 run_test compose_requires_explicit_adapter_and_sidecar_read_only_staging test_compose_requires_explicit_adapter_and_sidecar_read_only_staging
+run_test wrapper_honors_custom_dotenv_host_dirs test_wrapper_honors_custom_dotenv_host_dirs
+run_test wrapper_does_not_export_default_host_dirs_to_compose test_wrapper_does_not_export_default_host_dirs_to_compose
 
 printf '\nWrapper tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 if [[ "$FAIL" -ne 0 ]]; then

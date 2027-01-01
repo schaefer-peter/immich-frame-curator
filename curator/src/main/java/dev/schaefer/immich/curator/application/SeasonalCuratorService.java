@@ -40,7 +40,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
-import org.eclipse.microprofile.config.ConfigProvider;
 import tools.jackson.databind.ObjectMapper;
 
 @ApplicationScoped
@@ -109,7 +108,7 @@ public class SeasonalCuratorService {
                 stateStore,
                 frameSink,
                 config,
-                fallbackLifecycleConfig(),
+                defaultLifecycleConfig(),
                 clock);
     }
 
@@ -131,32 +130,16 @@ public class SeasonalCuratorService {
         return parent.resolve("results");
     }
 
-    private static BatchLifecycleConfig fallbackLifecycleConfig() {
-        Optional<Path> configuredResultsDir;
-        int retention;
-        try {
-            configuredResultsDir = ConfigProvider.getConfig()
-                    .getOptionalValue("curator.sidecar-results-dir", String.class)
-                    .filter(value -> !value.isBlank())
-                    .map(Path::of);
-            retention = ConfigProvider.getConfig()
-                    .getOptionalValue("curator.staging-retention", Integer.class)
-                    .orElse(1);
-        } catch (RuntimeException unavailable) {
-            configuredResultsDir = Optional.empty();
-            retention = 1;
-        }
-        Optional<Path> finalConfiguredResultsDir = configuredResultsDir;
-        int finalRetention = retention;
+    private static BatchLifecycleConfig defaultLifecycleConfig() {
         return new BatchLifecycleConfig() {
             @Override
             public Optional<Path> sidecarResultsDir() {
-                return finalConfiguredResultsDir;
+                return Optional.empty();
             }
 
             @Override
             public int stagingRetention() {
-                return finalRetention;
+                return 1;
             }
         };
     }
@@ -356,11 +339,15 @@ public class SeasonalCuratorService {
                 id -> lifecycle.flatMap(files -> files.findResult(id)));
         boolean openBatch = manifestBatchId.isPresent()
                 && !state.discardedBatchIds().contains(manifestBatchId.get())
-                && isOpenResult(currentResult);
+                && CuratorStateTransitions.isOpenResult(currentResult);
         if (openBatch && discardOpenBatch) {
             if (!dryRun) {
-                state = markBatchDiscarded(state, manifestBatchId.get());
+                String discardedBatchId = manifestBatchId.orElseThrow();
+                state = CuratorStateTransitions.markBatchDiscarded(state, discardedBatchId);
                 stateStore.save(state, false);
+                if (lifecycle.isPresent()) {
+                    lifecycle.get().markDiscarded(discardedBatchId, currentResult, now);
+                }
             }
             openBatch = false;
         }
@@ -400,7 +387,7 @@ public class SeasonalCuratorService {
         String batchId = nextBatchId(sinkId, now, state, manifestBatchId);
         if (selected.isEmpty()) {
             if (!dryRun) {
-                state = recordSuccessfulRun(state, today);
+                state = CuratorStateTransitions.recordSuccessfulRun(state, today);
                 stateStore.save(state, false);
             }
             return result(
@@ -435,14 +422,14 @@ public class SeasonalCuratorService {
             return result(selected, syncResult, true, false, selection);
         }
 
-        state = addPendingUploads(state, selected, sinkId, batchId, now);
+        state = CuratorStateTransitions.addPendingUploads(state, selected, sinkId, batchId, now);
         stateStore.save(state, false);
 
         Set<String> selectedIds = selected.stream()
                 .map(scored -> scored.asset().id())
                 .collect(Collectors.toSet());
         Map<String, String> confirmedSinkAssetIds = new HashMap<>();
-        CuratorState[] currentState = {state};
+        StateRecorder recorder = new StateRecorder(stateStore, state);
         FrameSyncResult syncResult = frameSink.sync(
                 new FrameBatch(batchId, assets, now, window),
                 false,
@@ -455,16 +442,14 @@ public class SeasonalCuratorService {
                         throw new IllegalStateException(
                                 "Sink " + sinkId + " reported an invalid upload " + upload);
                     }
-                    CuratorState updated = recordUpload(
-                            currentState[0],
+                    recorder.save(CuratorStateTransitions.recordUpload(
+                            recorder.current(),
                             new UploadedAsset(
                                     upload.immichAssetId(),
                                     sinkId,
                                     upload.sinkAssetId(),
                                     batchId,
-                                    now));
-                    stateStore.save(updated, false);
-                    currentState[0] = updated;
+                                    now)));
                     confirmedSinkAssetIds.put(upload.immichAssetId(), upload.sinkAssetId());
                 });
         Objects.requireNonNull(syncResult, "syncResult");
@@ -481,21 +466,18 @@ public class SeasonalCuratorService {
                                 + " reported an applied sync without a sink asset id for " + immichAssetId);
                     }
                     confirmedSinkAssetIds.put(immichAssetId, sinkAssetId);
-                    currentState[0] = recordUpload(
-                            currentState[0],
-                            new UploadedAsset(immichAssetId, sinkId, sinkAssetId, batchId, now));
-                    stateStore.save(currentState[0], false);
+                    recorder.save(CuratorStateTransitions.recordUpload(
+                            recorder.current(),
+                            new UploadedAsset(immichAssetId, sinkId, sinkAssetId, batchId, now)));
                 }
             } else {
-                currentState[0] = retainPendingForStagedAssets(
-                        currentState[0],
+                recorder.save(CuratorStateTransitions.retainPendingForStagedAssets(
+                        recorder.current(),
                         sinkId,
                         selectedIds,
-                        Set.copyOf(syncResult.assetIds()));
-                stateStore.save(currentState[0], false);
+                        Set.copyOf(syncResult.assetIds())));
             }
-            currentState[0] = recordSuccessfulRun(currentState[0], today);
-            stateStore.save(currentState[0], false);
+            recorder.save(CuratorStateTransitions.recordSuccessfulRun(recorder.current(), today));
         }
         return result(selected, syncResult, false, false, selection);
     }
@@ -538,6 +520,26 @@ public class SeasonalCuratorService {
                 selection.availableAfterCooldownCandidates());
     }
 
+    private static final class StateRecorder {
+
+        private final CuratorStateStore stateStore;
+        private CuratorState current;
+
+        private StateRecorder(CuratorStateStore stateStore, CuratorState initialState) {
+            this.stateStore = stateStore;
+            this.current = initialState;
+        }
+
+        private CuratorState current() {
+            return current;
+        }
+
+        private void save(CuratorState updated) {
+            stateStore.save(updated, false);
+            this.current = updated;
+        }
+    }
+
     private record Selection(
             List<ScoredAsset> selected,
             int fetchedCandidates,
@@ -573,14 +575,14 @@ public class SeasonalCuratorService {
         if (!changed) {
             return state;
         }
-        CuratorState current = copyWith(
+        CuratorState current = CuratorStateTransitions.copyWith(
                 state,
                 state.lastShownAt(),
                 state.uploadedAssets(),
                 remaining,
                 state.lastSuccessfulRunDate());
         for (UploadedAsset upload : recovered) {
-            current = recordUpload(current, upload);
+            current = CuratorStateTransitions.recordUpload(current, upload);
         }
         stateStore.save(current, false);
         return current;
@@ -603,7 +605,7 @@ public class SeasonalCuratorService {
                     .filter(asset -> !(sinkId.equals(asset.sinkId()) && removed.contains(asset.sinkAssetId())))
                     .toList();
             stateStore.save(
-                    copyWith(
+                    CuratorStateTransitions.copyWith(
                             state,
                             state.lastShownAt(),
                             remaining,
@@ -612,94 +614,6 @@ public class SeasonalCuratorService {
                     false);
         }
         return result;
-    }
-
-    private static CuratorState addPendingUploads(
-            CuratorState state,
-            List<ScoredAsset> selected,
-            String sinkId,
-            String batchId,
-            Instant now) {
-        List<PendingUpload> pendingUploads = new ArrayList<>(state.pendingUploads());
-        for (ScoredAsset scored : selected) {
-            String immichAssetId = scored.asset().id();
-            boolean alreadyPending = pendingUploads.stream()
-                    .anyMatch(pending -> sinkId.equals(pending.sinkId())
-                            && immichAssetId.equals(pending.immichAssetId()));
-            if (!alreadyPending) {
-                pendingUploads.add(new PendingUpload(immichAssetId, sinkId, batchId, now));
-            }
-        }
-        return copyWith(
-                state,
-                state.lastShownAt(),
-                state.uploadedAssets(),
-                pendingUploads,
-                state.lastSuccessfulRunDate());
-    }
-
-    private static CuratorState retainPendingForStagedAssets(
-            CuratorState state,
-            String sinkId,
-            Set<String> selectedIds,
-            Set<String> stagedIds) {
-        List<PendingUpload> pendingUploads = state.pendingUploads().stream()
-                .filter(pending -> !sinkId.equals(pending.sinkId())
-                        || !selectedIds.contains(pending.immichAssetId())
-                        || stagedIds.contains(pending.immichAssetId()))
-                .toList();
-        return copyWith(
-                state,
-                state.lastShownAt(),
-                state.uploadedAssets(),
-                pendingUploads,
-                state.lastSuccessfulRunDate());
-    }
-
-    private static CuratorState recordUpload(CuratorState state, UploadedAsset upload) {
-        Map<String, Instant> lastShownAt = new HashMap<>(state.lastShownAt());
-        lastShownAt.put(upload.immichAssetId(), upload.uploadedAt());
-        List<UploadedAsset> uploadedAssets = new ArrayList<>(state.uploadedAssets());
-        boolean alreadyRecorded = uploadedAssets.stream()
-                .anyMatch(existing -> upload.sinkId().equals(existing.sinkId())
-                        && upload.sinkAssetId().equals(existing.sinkAssetId()));
-        if (!alreadyRecorded) {
-            uploadedAssets.add(upload);
-        }
-        List<PendingUpload> pendingUploads = state.pendingUploads().stream()
-                .filter(pending -> !(upload.sinkId().equals(pending.sinkId())
-                        && upload.immichAssetId().equals(pending.immichAssetId())))
-                .toList();
-        return copyWith(
-                state,
-                lastShownAt,
-                uploadedAssets,
-                pendingUploads,
-                state.lastSuccessfulRunDate());
-    }
-
-    private static CuratorState recordSuccessfulRun(CuratorState state, LocalDate date) {
-        return copyWith(
-                state,
-                state.lastShownAt(),
-                state.uploadedAssets(),
-                state.pendingUploads(),
-                date);
-    }
-
-    private static CuratorState copyWith(
-            CuratorState state,
-            Map<String, Instant> lastShownAt,
-            List<UploadedAsset> uploadedAssets,
-            List<PendingUpload> pendingUploads,
-            LocalDate lastSuccessfulRunDate) {
-        return new CuratorState(
-                lastShownAt,
-                uploadedAssets,
-                pendingUploads,
-                lastSuccessfulRunDate,
-                state.discardedBatchIds(),
-                state.reconciledBatchIds());
     }
 
     private CuratorState reconcileSidecarResults(CuratorState state, String sinkId, Instant now) {
@@ -730,8 +644,9 @@ public class SeasonalCuratorService {
                         ? item.finishedAt()
                         : result.finishedAt() != null
                                 ? result.finishedAt()
-                                : existingUploadedAt(current, sinkId, item.sinkAssetId()).orElse(now);
-                current = recordUpload(
+                                : CuratorStateTransitions.existingUploadedAt(current, sinkId, item.sinkAssetId())
+                                        .orElse(now);
+                current = CuratorStateTransitions.recordUpload(
                         current,
                         new UploadedAsset(
                                 item.assetId(),
@@ -741,60 +656,13 @@ public class SeasonalCuratorService {
                                 uploadedAt));
             }
             if (finalized && !current.reconciledBatchIds().contains(batchId)) {
-                current = addReconciledBatchId(current, batchId);
+                current = CuratorStateTransitions.addReconciledBatchId(current, batchId);
             }
         }
         if (!current.equals(state)) {
             stateStore.save(current, false);
         }
         return current;
-    }
-
-    private static Optional<Instant> existingUploadedAt(
-            CuratorState state, String sinkId, String sinkAssetId) {
-        return state.uploadedAssets().stream()
-                .filter(asset -> sinkId.equals(asset.sinkId())
-                        && sinkAssetId.equals(asset.sinkAssetId()))
-                .map(UploadedAsset::uploadedAt)
-                .findFirst();
-    }
-
-    private static boolean isOpenResult(Optional<BatchResult> result) {
-        if (result.isEmpty()) {
-            return true;
-        }
-        BatchStatus status = result.get().status();
-        return status == BatchStatus.PARTIAL || status == BatchStatus.FAILED;
-    }
-
-    private static CuratorState markBatchDiscarded(CuratorState state, String batchId) {
-        if (state.discardedBatchIds().contains(batchId)) {
-            return state;
-        }
-        List<String> discardedBatchIds = new ArrayList<>(state.discardedBatchIds());
-        discardedBatchIds.add(batchId);
-        return new CuratorState(
-                state.lastShownAt(),
-                state.uploadedAssets(),
-                state.pendingUploads(),
-                state.lastSuccessfulRunDate(),
-                discardedBatchIds,
-                state.reconciledBatchIds());
-    }
-
-    private static CuratorState addReconciledBatchId(CuratorState state, String batchId) {
-        if (state.reconciledBatchIds().contains(batchId)) {
-            return state;
-        }
-        List<String> reconciledBatchIds = new ArrayList<>(state.reconciledBatchIds());
-        reconciledBatchIds.add(batchId);
-        return new CuratorState(
-                state.lastShownAt(),
-                state.uploadedAssets(),
-                state.pendingUploads(),
-                state.lastSuccessfulRunDate(),
-                state.discardedBatchIds(),
-                reconciledBatchIds);
     }
 
     private String nextBatchId(

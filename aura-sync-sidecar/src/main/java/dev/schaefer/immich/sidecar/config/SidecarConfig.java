@@ -35,7 +35,7 @@ public interface SidecarConfig {
         @WithDefault("3")
         int maxAttempts();
 
-        @WithDefault("2000,4000,8000")
+        @WithDefault("2000,4000")
         String retryBackoffMs();
     }
 

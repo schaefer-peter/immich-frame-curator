@@ -5,13 +5,17 @@ import dev.schaefer.immich.manifest.Manifest;
 import dev.schaefer.immich.manifest.ManifestItem;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraApiConfig;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraApiException;
+import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraCropGeometry;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraHttpClient;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraHttpRequest;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraHttpResponse;
+import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraJson;
+import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraHttpStatuses;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3UploadRequest;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3UploadResult;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3Uploader;
-import dev.schaefer.immich.sidecar.adapters.fs.AtomicFiles;
+import dev.schaefer.immich.manifest.AtomicFiles;
+import dev.schaefer.immich.sidecar.domain.ErrorMessages;
 import dev.schaefer.immich.sidecar.domain.PreparedImage;
 import dev.schaefer.immich.sidecar.domain.PresentationMode;
 import dev.schaefer.immich.sidecar.ports.CleanupOutcome;
@@ -54,7 +58,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     private static final String DEFAULT_USER_AGENT = "AuraFrames/1.0 com.pushd.client";
     private static final String DATA_UTI_JPEG = "public.jpeg";
-    private static final double ASPEN_FRAME_ASPECT_RATIO = 4.0 / 3.0;
+    private static final String JPEG_FILE_EXTENSION = ".jpg";
     private static final DateTimeFormatter TAKEN_AT_FORMAT = DateTimeFormatter
             .ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'", Locale.ROOT)
             .withZone(ZoneOffset.UTC);
@@ -62,6 +66,8 @@ public final class AuraApiUploadAdapter implements UploadPort {
     private final AuraApiConfig config;
     private final AuraHttpClient httpClient;
     private final AuraS3Uploader s3Uploader;
+    private volatile String activeSessionUserId;
+    private volatile String activeSessionAuthToken;
 
     public AuraApiUploadAdapter(
             AuraApiConfig config,
@@ -103,7 +109,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
             }
             return outcome;
         } catch (RuntimeException failure) {
-            String message = sanitize(errorMessage(failure));
+            String message = sanitize(ErrorMessages.message(failure));
             if (failure instanceof AuraApiException apiFailure && apiFailure.retryable()) {
                 return UploadOutcome.retryableFailure(message, 1);
             }
@@ -140,7 +146,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
                     removed.add(sinkAssetId);
                 } catch (RuntimeException failure) {
                     if (firstError == null) {
-                        firstError = sanitize(errorMessage(failure));
+                        firstError = sanitize(ErrorMessages.message(failure));
                     }
                     for (String remaining : sinkAssetIds.subList(index, sinkAssetIds.size())) {
                         failed.add(remaining);
@@ -157,7 +163,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
                     failed);
         } catch (RuntimeException failure) {
             return CleanupOutcome.failure(
-                    sanitize(errorMessage(failure)),
+                    sanitize(ErrorMessages.message(failure)),
                     Set.of(),
                     Set.copyOf(sinkAssetIds));
         }
@@ -171,9 +177,9 @@ public final class AuraApiUploadAdapter implements UploadPort {
         String path = "/frames/" + encodePathSegment(config.frameId()) + "/remove_asset.json";
         AuraHttpResponse response = send(session, "POST", path, toJson(body));
         JsonNode root = requireJsonSuccess(response, "Aura remove_asset");
-        JsonNode numberFailed = findField(root, "number_failed");
+        JsonNode numberFailed = AuraJson.findField(root, "number_failed");
         if (numberFailed != null && numberFailed.isNumber() && numberFailed.asInt() > 0) {
-            String message = errorText(findField(root, "error"));
+            String message = AuraJson.errorText(AuraJson.findField(root, "error"));
             throw new AuraApiException("Aura remove_asset reported failures: number_failed="
                     + numberFailed.asInt()
                     + (message == null ? "" : ": " + message));
@@ -184,11 +190,26 @@ public final class AuraApiUploadAdapter implements UploadPort {
         if (config.loginEnabled()) {
             Session cached = loadCachedSession();
             if (cached != null) {
+                recordActiveSession(cached);
                 return cached;
             }
             return login();
         }
-        return new Session(config.userId(), config.authToken());
+        Session session = new Session(config.userId(), config.authToken());
+        recordActiveSession(session);
+        return session;
+    }
+
+    private void recordActiveSession(Session session) {
+        if (session == null) {
+            return;
+        }
+        if (session.userId() != null && !session.userId().isBlank()) {
+            activeSessionUserId = session.userId();
+        }
+        if (session.authToken() != null && !session.authToken().isBlank()) {
+            activeSessionAuthToken = session.authToken();
+        }
     }
 
     private Session login() {
@@ -205,12 +226,13 @@ public final class AuraApiUploadAdapter implements UploadPort {
         AuraHttpResponse response = sendUnauthenticated("POST", "/login.json", toJson(body));
         JsonNode root = requireJsonSuccess(response, "Aura login");
         JsonNode currentUser = findCurrentUser(root);
-        String userId = textValue(currentUser, "id", "user_id");
-        String authToken = textValue(currentUser, "auth_token", "token");
+        String userId = AuraJson.textValue(currentUser, "id", "user_id");
+        String authToken = AuraJson.textValue(currentUser, "auth_token", "token");
         if (userId == null || authToken == null) {
             throw new AuraApiException("Aura login response did not include a user ID and auth token");
         }
         Session session = new Session(userId, authToken);
+        recordActiveSession(session);
         saveCachedSession(session);
         return session;
     }
@@ -238,8 +260,8 @@ public final class AuraApiUploadAdapter implements UploadPort {
         }
         try {
             JsonNode root = OBJECT_MAPPER.readTree(cacheFile.toFile());
-            String userId = textValue(root, "userId", "user_id");
-            String authToken = textValue(root, "authToken", "auth_token");
+            String userId = AuraJson.textValue(root, "userId", "user_id");
+            String authToken = AuraJson.textValue(root, "authToken", "auth_token");
             if (userId != null && authToken != null) {
                 return new Session(userId, authToken);
             }
@@ -275,7 +297,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
         }
         if (frames != null && frames.isArray()) {
             for (JsonNode frame : frames) {
-                String id = textValue(frame, "id", "frame_id");
+                String id = AuraJson.textValue(frame, "id", "frame_id");
                 if (id != null) {
                     frameIds.add(id);
                 }
@@ -295,7 +317,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
         String path = "/frames/" + encodePathSegment(config.frameId()) + "/select_asset.json";
         AuraHttpResponse response = send(session, "POST", path, toJson(body));
         JsonNode root = requireJsonSuccess(response, "Aura select_asset");
-        JsonNode numberFailed = findField(root, "number_failed");
+        JsonNode numberFailed = AuraJson.findField(root, "number_failed");
         if (numberFailed != null && numberFailed.isNumber() && numberFailed.asInt() > 0) {
             throw new AuraApiException(
                     "Aura select_asset reported failures: number_failed=" + numberFailed.asInt());
@@ -303,7 +325,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
     }
 
     private String uploadToS3(PreparedImage image) {
-        String key = UUID.randomUUID() + extensionFor(image.contentType());
+        String key = UUID.randomUUID() + JPEG_FILE_EXTENSION;
         AuraS3UploadResult result = s3Uploader.upload(new AuraS3UploadRequest(
                 config.s3Bucket(),
                 config.cognitoRegion(),
@@ -342,7 +364,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
         body.put("assets", List.of(asset));
         AuraHttpResponse response = send(session, "PUT", "/assets/batch_update.json", toJson(body));
         JsonNode root = requireJsonSuccess(response, "Aura batch_update");
-        JsonNode numberFailed = findField(root, "number_failed");
+        JsonNode numberFailed = AuraJson.findField(root, "number_failed");
         if (numberFailed != null && numberFailed.isNumber() && numberFailed.asInt() > 0) {
             throw new AuraApiException(
                     "Aura batch_update reported failures: number_failed=" + numberFailed.asInt());
@@ -359,8 +381,9 @@ public final class AuraApiUploadAdapter implements UploadPort {
                 ? config.landscapePresentation()
                 : config.portraitPresentation();
         String rect = mode == PresentationMode.CROP
-                ? centeredCropRect(image.width(), image.height(), ASPEN_FRAME_ASPECT_RATIO)
-                : fullImageRect();
+                ? AuraCropGeometry.centeredCropRect(
+                        image.width(), image.height(), AuraCropGeometry.ASPEN_FRAME_ASPECT_RATIO)
+                : AuraCropGeometry.fullImageRect();
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("id", sinkAssetId);
         body.put("local_identifier", localIdentifier);
@@ -375,85 +398,40 @@ public final class AuraApiUploadAdapter implements UploadPort {
         requireJsonSuccess(response, "Aura crop");
     }
 
-    /**
-     * Rects are normalized "x,y,width,height" strings derived from the prepared image and the
-     * Aspen 4:3 panel aspect ratio; the exact wire encoding is an assumption until the manual
-     * Aura spike confirms it.
-     */
-    private static String centeredCropRect(int width, int height, double targetAspect) {
-        if (width <= 0 || height <= 0) {
-            return fullImageRect();
-        }
-        double imageAspect = (double) width / height;
-        double cropX;
-        double cropY;
-        double cropWidth;
-        double cropHeight;
-        if (imageAspect > targetAspect) {
-            cropWidth = height * targetAspect;
-            cropHeight = height;
-            cropX = (width - cropWidth) / 2.0;
-            cropY = 0.0;
-        } else {
-            cropWidth = width;
-            cropHeight = width / targetAspect;
-            cropX = 0.0;
-            cropY = (height - cropHeight) / 2.0;
-        }
-        return normalizeRect(cropX, cropY, cropWidth, cropHeight, width, height);
-    }
-
-    private static String fullImageRect() {
-        return normalizedRect(0.0, 0.0, 1.0, 1.0);
-    }
-
-    private static String normalizeRect(
-            double x, double y, double width, double height, int imageWidth, int imageHeight) {
-        return normalizedRect(
-                x / imageWidth,
-                y / imageHeight,
-                width / imageWidth,
-                height / imageHeight);
-    }
-
-    private static String normalizedRect(double x, double y, double width, double height) {
-        return String.format(Locale.ROOT, "%.4f,%.4f,%.4f,%.4f", x, y, width, height);
-    }
-
     private UploadOutcome parseBatchUpdateOutcome(JsonNode root, String localIdentifier) {
         for (String arrayName : List.of("successes", "assets")) {
-            JsonNode entries = findField(root, arrayName);
+            JsonNode entries = AuraJson.findField(root, arrayName);
             if (entries != null && entries.isArray()) {
                 for (JsonNode entry : entries) {
-                    String entryLocalId = textValue(entry, "local_identifier", "asset_local_identifier");
+                    String entryLocalId = AuraJson.textValue(entry, "local_identifier", "asset_local_identifier");
                     if (entryLocalId != null && !entryLocalId.equals(localIdentifier)) {
                         continue;
                     }
-                    String entryError = textValue(entry, "error", "message");
-                    if (entryError != null && textValue(entry, "id", "asset_id", "sink_asset_id") == null) {
+                    String entryError = AuraJson.textValue(entry, "error", "message");
+                    if (entryError != null && AuraJson.textValue(entry, "id", "asset_id", "sink_asset_id") == null) {
                         throw new AuraApiException("Aura batch_update entry error: " + entryError);
                     }
-                    String id = textValue(entry, "id", "asset_id", "sink_asset_id");
+                    String id = AuraJson.textValue(entry, "id", "asset_id", "sink_asset_id");
                     if (id != null) {
                         return outcomeForEntry(entry, id);
                     }
                 }
             }
         }
-        JsonNode ids = findField(root, "ids");
+        JsonNode ids = AuraJson.findField(root, "ids");
         if (ids != null && ids.isArray() && !ids.isEmpty()) {
             JsonNode first = ids.get(0);
             if (first != null && first.isString()) {
                 return UploadOutcome.uploaded(first.asString());
             }
         }
-        String direct = textValue(root, "id", "asset_id", "sink_asset_id");
+        String direct = AuraJson.textValue(root, "id", "asset_id", "sink_asset_id");
         if (direct != null) {
             return UploadOutcome.uploaded(direct);
         }
         JsonNode result = root.get("result");
         if (result != null && result.isObject()) {
-            String resultId = textValue(result, "id", "asset_id", "sink_asset_id");
+            String resultId = AuraJson.textValue(result, "id", "asset_id", "sink_asset_id");
             if (resultId != null) {
                 return UploadOutcome.uploaded(resultId);
             }
@@ -462,19 +440,19 @@ public final class AuraApiUploadAdapter implements UploadPort {
     }
 
     private UploadOutcome outcomeForEntry(JsonNode entry, String sinkAssetId) {
-        String status = textValue(entry, "status", "result");
-        JsonNode skippedNode = entry == null ? null : entry.get("skipped");
+        String status = AuraJson.textValue(entry, "status", "result");
+        JsonNode skippedNode = entry.get("skipped");
         boolean skipped = (status != null && "skipped".equalsIgnoreCase(status))
                 || (skippedNode != null && skippedNode.isBoolean() && skippedNode.asBoolean());
         if (skipped) {
-            String reason = textValue(entry, "reason", "message");
+            String reason = AuraJson.textValue(entry, "reason", "message");
             return new UploadOutcome(
                     ItemStatus.SKIPPED,
                     sinkAssetId,
                     reason == null ? "Aura reported asset as skipped" : reason,
                     1);
         }
-        String entryError = textValue(entry, "error");
+        String entryError = AuraJson.textValue(entry, "error");
         if (entryError != null) {
             throw new AuraApiException("Aura batch_update entry error: " + entryError);
         }
@@ -507,7 +485,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
             return httpClient.send(new AuraHttpRequest(method, uri, headers, body));
         } catch (RuntimeException failure) {
             throw AuraApiException.retryable(
-                    "Aura API request failed (" + method + " " + path + "): " + errorMessage(failure));
+                    "Aura API request failed (" + method + " " + path + "): " + ErrorMessages.message(failure));
         }
     }
 
@@ -522,9 +500,8 @@ public final class AuraApiUploadAdapter implements UploadPort {
                             + "; check credentials or enable login; not retrying");
         }
         if (!response.isSuccessful()) {
-            String message = responseErrorMessage(response.body());
-            boolean retryable = response.statusCode() == 429
-                    || (response.statusCode() >= 500 && response.statusCode() <= 599);
+            String message = AuraJson.responseErrorMessage(response.body());
+            boolean retryable = AuraHttpStatuses.isRetryable(response.statusCode());
             throw new AuraApiException(
                     operation + " failed with HTTP " + response.statusCode()
                             + (message == null ? "" : ": " + message),
@@ -537,7 +514,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
         } catch (RuntimeException failure) {
             throw new AuraApiException(operation + " returned invalid JSON");
         }
-        String error = errorText(findField(root, "error"));
+        String error = AuraJson.errorText(AuraJson.findField(root, "error"));
         if (error != null) {
             throw new AuraApiException(operation + " returned error: " + error);
         }
@@ -553,75 +530,6 @@ public final class AuraApiUploadAdapter implements UploadPort {
         } catch (IOException ignored) {
             // Best effort: the current run still fails clearly without retrying.
         }
-    }
-
-    private static String errorText(JsonNode error) {
-        if (error == null || error.isNull()) {
-            return null;
-        }
-        if (error.isString()) {
-            String text = error.asString();
-            return text.isBlank() ? null : text;
-        }
-        if (error.isObject()) {
-            String message = textValue(error, "message", "error");
-            if (message != null) {
-                return message;
-            }
-        }
-        return null;
-    }
-
-    private static JsonNode findField(JsonNode root, String field) {
-        if (root == null || !root.isObject()) {
-            return null;
-        }
-        JsonNode direct = root.get(field);
-        if (direct != null) {
-            return direct;
-        }
-        JsonNode result = root.get("result");
-        if (result != null && result.isObject()) {
-            return result.get(field);
-        }
-        return null;
-    }
-
-    private static String textValue(JsonNode node, String... fields) {
-        if (node == null || !node.isObject()) {
-            return null;
-        }
-        for (String field : fields) {
-            JsonNode value = node.get(field);
-            if (value != null && value.isString() && !value.asString().isBlank()) {
-                return value.asString();
-            }
-        }
-        return null;
-    }
-
-    private static String responseErrorMessage(String body) {
-        if (body == null || body.isBlank()) {
-            return null;
-        }
-        try {
-            JsonNode root = OBJECT_MAPPER.readTree(body);
-            String error = errorText(findField(root, "error"));
-            if (error == null) {
-                error = errorText(findField(root, "message"));
-            }
-            if (error != null) {
-                return truncate(error);
-            }
-        } catch (RuntimeException ignored) {
-            // Do not echo arbitrary response bodies in errors.
-        }
-        return null;
-    }
-
-    private static String truncate(String value) {
-        String trimmed = value.strip();
-        return trimmed.length() <= 200 ? trimmed : trimmed.substring(0, 200) + "...";
     }
 
     private static String toJson(Object value) {
@@ -645,13 +553,6 @@ public final class AuraApiUploadAdapter implements UploadPort {
         return image.width() > image.height();
     }
 
-    private static String extensionFor(String contentType) {
-        if ("image/jpeg".equals(contentType)) {
-            return ".jpg";
-        }
-        return ".jpg";
-    }
-
     private static String encodePathSegment(String value) {
         return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
     }
@@ -665,7 +566,9 @@ public final class AuraApiUploadAdapter implements UploadPort {
                 valueOrEmpty(config.authToken()),
                 valueOrEmpty(config.password()),
                 valueOrEmpty(config.email()),
-                valueOrEmpty(config.userId()))) {
+                valueOrEmpty(config.userId()),
+                valueOrEmpty(activeSessionAuthToken),
+                valueOrEmpty(activeSessionUserId))) {
             if (!secret.isEmpty()) {
                 sanitized = sanitized.replace(secret, "***REDACTED***");
             }
@@ -675,11 +578,6 @@ public final class AuraApiUploadAdapter implements UploadPort {
 
     private static String valueOrEmpty(String value) {
         return value == null ? "" : value;
-    }
-
-    private static String errorMessage(RuntimeException failure) {
-        String message = failure.getMessage();
-        return message == null || message.isBlank() ? failure.getClass().getSimpleName() : message;
     }
 
     private static final class Session {

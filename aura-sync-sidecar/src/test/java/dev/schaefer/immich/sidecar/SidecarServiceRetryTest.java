@@ -57,6 +57,29 @@ class SidecarServiceRetryTest {
     }
 
     @Test
+    void defaultSettingsAttemptThreeTimesWithReachableTwoAndFourSecondBackoff() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        SidecarTestSupport.writeManifest(stagingDir, "batch-default-retry", List.of("asset-a"));
+        List<Long> sleeps = new ArrayList<>();
+        List<String> calls = new ArrayList<>();
+        UploadPort port = port(attempted -> {
+            calls.add(attempted);
+            return UploadOutcome.retryableFailure("HTTP 429", 1);
+        });
+
+        SidecarRunResult run = SidecarTestSupport.service(
+                        stateDir, SidecarRunSettings.defaults(), sleeps)
+                .run(stagingDir, port);
+
+        assertEquals(2, run.exitCode());
+        assertEquals(BatchStatus.PARTIAL, run.result().status());
+        assertEquals(List.of("asset-a", "asset-a", "asset-a"), calls);
+        assertEquals(List.of(2000L, 4000L), sleeps);
+        BatchResultItemAssertion.assertItem(run.result(), 0, ItemStatus.FAILED, null, 3, "HTTP 429");
+    }
+
+    @Test
     void usesFullBackoffScheduleWhenMoreAttemptsAreConfigured() throws IOException {
         Path stagingDir = tempDir.resolve("staging");
         Path stateDir = tempDir.resolve("state");
