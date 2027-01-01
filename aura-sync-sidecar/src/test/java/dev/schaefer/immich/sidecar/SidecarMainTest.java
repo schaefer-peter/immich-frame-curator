@@ -21,12 +21,14 @@ import dev.schaefer.immich.sidecar.adapters.state.JsonSidecarStateStore;
 import dev.schaefer.immich.sidecar.adapters.upload.UploadPortFactory;
 import dev.schaefer.immich.sidecar.application.SidecarService;
 import dev.schaefer.immich.sidecar.config.SidecarConfig;
+import dev.schaefer.immich.sidecar.domain.PreparedImage;
 import dev.schaefer.immich.sidecar.domain.SidecarState;
 import dev.schaefer.immich.sidecar.ports.CleanupOutcome;
 import dev.schaefer.immich.sidecar.ports.CleanupRequest;
 import dev.schaefer.immich.sidecar.ports.UploadOutcome;
 import dev.schaefer.immich.sidecar.ports.UploadPort;
 import dev.schaefer.immich.sidecar.ports.UploadRequest;
+import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
@@ -58,6 +60,112 @@ class SidecarMainTest {
 
     @TempDir
     Path tempDir;
+
+    @Test
+    void pipelineUploadsPreparedJpegBytesInsteadOfRawStagedOriginal() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        byte[] original = TestImages.png(2500, 1250);
+        writeFixture(stagingDir, "batch-prepared", List.of("asset-a"), original, 2500, 1250);
+        List<PreparedImage> uploadedImages = new ArrayList<>();
+        UploadPort capturingPort = new UploadPort() {
+            @Override
+            public String adapterName() {
+                return "capturing";
+            }
+
+            @Override
+            public UploadOutcome upload(UploadRequest request) {
+                uploadedImages.add(request.image());
+                return UploadOutcome.uploaded("sink-1");
+            }
+
+            @Override
+            public CleanupOutcome cleanup(CleanupRequest request) {
+                return CleanupOutcome.success(Set.of());
+            }
+        };
+        UploadPortFactory factory = new UploadPortFactory() {
+            @Override
+            public UploadPort create(Optional<String> configuredAdapter) {
+                return capturingPort;
+            }
+        };
+
+        RunResult run = runMain(
+                new TestConfig(stagingDir, stateDir, Optional.of("dry-run")), factory);
+
+        assertEquals(0, run.exitCode(), run.err());
+        assertEquals(1, uploadedImages.size());
+        PreparedImage image = uploadedImages.get(0);
+        assertEquals("image/jpeg", image.contentType());
+        assertEquals(2048, image.width());
+        assertEquals(1024, image.height());
+        byte[] bytes = image.bytes();
+        assertEquals((byte) 0xFF, bytes[0]);
+        assertEquals((byte) 0xD8, bytes[1]);
+        assertFalse(bytes.length == original.length);
+        assertArrayEquals(
+                original,
+                Files.readAllBytes(stagingDir.resolve("batches/batch-prepared/asset-a.jpg")));
+        BufferedImage decoded = TestImages.decode(bytes);
+        assertEquals(2048, decoded.getWidth());
+        assertEquals(1024, decoded.getHeight());
+    }
+
+    @Test
+    void malformedStagedImageFailsItemAndWritesPartialResultWithoutCallingUpload() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        Manifest manifest = writeFixture(
+                stagingDir,
+                "batch-malformed",
+                List.of("asset-bad", "asset-good"),
+                "not-an-image".getBytes(StandardCharsets.UTF_8),
+                40,
+                30);
+        AtomicInteger uploadCalls = new AtomicInteger();
+        UploadPort port = new UploadPort() {
+            @Override
+            public String adapterName() {
+                return "counting";
+            }
+
+            @Override
+            public UploadOutcome upload(UploadRequest request) {
+                uploadCalls.incrementAndGet();
+                return UploadOutcome.uploaded("sink-1");
+            }
+
+            @Override
+            public CleanupOutcome cleanup(CleanupRequest request) {
+                return CleanupOutcome.success(Set.of());
+            }
+        };
+        UploadPortFactory factory = new UploadPortFactory() {
+            @Override
+            public UploadPort create(Optional<String> configuredAdapter) {
+                return port;
+            }
+        };
+
+        RunResult run = runMain(
+                new TestConfig(stagingDir, stateDir, Optional.of("dry-run")), factory);
+
+        assertEquals(2, run.exitCode(), run.err());
+        assertEquals(0, uploadCalls.get());
+        BatchResult result = objectMapper.readValue(
+                stateDir.resolve("results/" + manifest.batchId() + ".json").toFile(),
+                BatchResult.class);
+        assertEquals(BatchStatus.PARTIAL, result.status());
+        assertEquals(ItemStatus.FAILED, result.items().get(0).status());
+        assertNotNull(result.items().get(0).error());
+        assertTrue(result.items().get(0).error().toLowerCase().contains("image"), result.items().get(0).error());
+        assertNull(result.items().get(0).sinkAssetId());
+        assertEquals(0, result.items().get(0).attempts());
+        assertEquals(ItemStatus.SKIPPED, result.items().get(1).status());
+        assertEquals(0, result.items().get(1).attempts());
+    }
 
     @Test
     void dryRunAdapterProcessesValidFixtureAndWritesPerBatchResultAndState() throws IOException {
@@ -252,6 +360,38 @@ class SidecarMainTest {
     }
 
     @Test
+    void manualExportAdapterWritesPreparedJpegAndResultFileToExportDir() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        Path exportDir = tempDir.resolve("export");
+        writeFixture(stagingDir, "batch-export", List.of("asset-a"));
+        TestConfig config = new TestConfig(
+                stagingDir, stateDir, Optional.of("manual-export"), exportDir);
+
+        RunResult run = runMain(config, new UploadPortFactory(exportDir));
+
+        assertEquals(0, run.exitCode(), run.err());
+        assertTrue(run.out().contains("Adapter: manual-export"), run.out());
+        assertTrue(run.out().contains("Status: success"), run.out());
+        Path batchExportDir = exportDir.resolve("batch-export");
+        assertTrue(Files.isRegularFile(batchExportDir.resolve("result.json")));
+        try (var files = Files.list(batchExportDir)) {
+            List<Path> jpegs = files.filter(path -> path.getFileName().toString().endsWith(".jpg"))
+                    .toList();
+            assertEquals(1, jpegs.size());
+            assertNotNull(TestImages.decode(Files.readAllBytes(jpegs.get(0))));
+        }
+        BatchResult result = objectMapper.readValue(
+                stateDir.resolve("results/batch-export.json").toFile(), BatchResult.class);
+        assertEquals(BatchStatus.SUCCESS, result.status());
+        assertEquals(ItemStatus.UPLOADED, result.items().get(0).status());
+        assertNull(result.items().get(0).sinkAssetId());
+        SidecarState state = objectMapper.readValue(
+                stateDir.resolve("sidecar-state.json").toFile(), SidecarState.class);
+        assertTrue(state.trackedAssets().isEmpty());
+    }
+
+    @Test
     void rejectsUnsupportedManifestSchemaVersion() throws IOException {
         Path stagingDir = tempDir.resolve("staging");
         Path stateDir = tempDir.resolve("state");
@@ -314,7 +454,7 @@ class SidecarMainTest {
 
     @Test
     void missingOrUnimplementedAdapterSelectionExitsFatalWithoutWritingOutputs() throws IOException {
-        for (String adapter : List.of("aura-api", "manual-export")) {
+        for (String adapter : List.of("aura-api")) {
             Path caseDir = tempDir.resolve("adapter-" + adapter);
             Path stagingDir = caseDir.resolve("staging");
             Path stateDir = caseDir.resolve("state");
@@ -422,6 +562,12 @@ class SidecarMainTest {
     }
 
     private Manifest writeFixture(Path stagingDir, String batchId, List<String> assetIds) throws IOException {
+        return writeFixture(stagingDir, batchId, assetIds, TestImages.png(40, 30), 40, 30);
+    }
+
+    private Manifest writeFixture(
+            Path stagingDir, String batchId, List<String> assetIds, byte[] imageBytes, int width, int height)
+            throws IOException {
         ManifestWriter writer = new ManifestWriter(objectMapper);
         List<ManifestItem> items = assetIds.stream()
                 .map(assetId -> {
@@ -429,7 +575,7 @@ class SidecarMainTest {
                     Path stagedPath = stagingDir.resolve(stagedFile);
                     try {
                         Files.createDirectories(stagedPath.getParent());
-                        Files.writeString(stagedPath, "image-bytes-" + assetId);
+                        Files.write(stagedPath, imageBytes);
                         String sha256 = ManifestWriter.sha256Hex(stagedPath);
                         return new ManifestItem(
                                 assetId,
@@ -438,8 +584,8 @@ class SidecarMainTest {
                                 sha256,
                                 CAPTURED_AT,
                                 CAPTURE_DATE,
-                                4000,
-                                3000);
+                                width,
+                                height);
                     } catch (IOException failure) {
                         throw new IllegalStateException(failure);
                     }
@@ -461,7 +607,12 @@ class SidecarMainTest {
     private record RunResult(int exitCode, String out, String err) {
     }
 
-    private record TestConfig(Path stagingDir, Path stateDir, Optional<String> adapter)
+    private record TestConfig(
+            Path stagingDir, Path stateDir, Optional<String> adapter, Path exportDir)
             implements SidecarConfig {
+
+        TestConfig(Path stagingDir, Path stateDir, Optional<String> adapter) {
+            this(stagingDir, stateDir, adapter, Path.of("/export"));
+        }
     }
 }

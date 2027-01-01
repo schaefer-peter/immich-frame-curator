@@ -6,15 +6,30 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.schaefer.immich.sidecar.adapters.upload.DryRunUploadAdapter;
+import dev.schaefer.immich.sidecar.adapters.upload.ManualExportUploadAdapter;
 import dev.schaefer.immich.sidecar.adapters.upload.UploadPortFactory;
 import dev.schaefer.immich.sidecar.ports.UploadPort;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class UploadPortFactoryTest {
 
     private final UploadPortFactory factory = new UploadPortFactory();
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void manualExportSelectionReturnsManualExportAdapterForConfiguredDirectory() {
+        Path exportDir = tempDir.resolve("export");
+        UploadPort port = new UploadPortFactory(exportDir).create(Optional.of("manual-export"));
+
+        assertInstanceOf(ManualExportUploadAdapter.class, port);
+        assertEquals("manual-export", port.adapterName());
+    }
 
     @Test
     void dryRunSelectionReturnsDryRunAdapter() {
@@ -40,15 +55,13 @@ class UploadPortFactoryTest {
     }
 
     @Test
-    void unimplementedAdaptersFailClearlyWithoutFallback() {
-        for (String adapter : List.of("aura-api", "manual-export")) {
-            IllegalArgumentException failure = assertThrows(
-                    IllegalArgumentException.class, () -> factory.create(Optional.of(adapter)));
+    void unimplementedAuraApiAdapterFailsClearlyWithoutFallback() {
+        IllegalArgumentException failure = assertThrows(
+                IllegalArgumentException.class, () -> factory.create(Optional.of("aura-api")));
 
-            assertTrue(failure.getMessage().contains(adapter), failure.getMessage());
-            assertTrue(failure.getMessage().contains("not implemented"), failure.getMessage());
-            assertTrue(failure.getMessage().contains("no fallback"), failure.getMessage());
-        }
+        assertTrue(failure.getMessage().contains("aura-api"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("not implemented"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("no fallback"), failure.getMessage());
     }
 
     @Test
