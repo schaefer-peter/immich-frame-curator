@@ -2,8 +2,8 @@
 # End-to-end verification of the sidecar Quarkus jar against a temporary staging
 # fixture manifest v1 + staged JPEG using only the dry-run and manual-export
 # adapters. This performs NO live Immich or Aura calls and does not validate the
-# unofficial Aura API; the manual spike in docs/spikes/aura-spike-runbook.md
-# remains the only live Aura verification.
+# unofficial Aura API; the completed manual spike results are recorded in
+# docs/spikes/aura-spike-results.md.
 #
 # Usage:
 #   scripts/verify-e2e.sh              # builds :aura-sync-sidecar:quarkusBuild first
@@ -228,7 +228,7 @@ else
 fi
 
 printf '\nE2E verification checks passed: %d (failures: %d)\n' "$CHECKS" "$FAILURES"
-printf 'Note: live Immich and Aura are not exercised here; see docs/spikes/aura-spike-runbook.md.\n'
+printf 'Note: live Immich and Aura are not exercised here; see docs/spikes/aura-spike-results.md.\n'
 if [[ "$FAILURES" -ne 0 ]]; then
   exit 1
 fi

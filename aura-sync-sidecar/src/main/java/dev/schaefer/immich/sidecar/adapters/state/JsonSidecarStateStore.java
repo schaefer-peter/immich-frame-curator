@@ -36,8 +36,12 @@ public class JsonSidecarStateStore implements SidecarStateStore {
 
     @Override
     public SidecarState load() {
-        if (!Files.isRegularFile(stateFile)) {
+        if (Files.notExists(stateFile)) {
             return SidecarState.empty();
+        }
+        if (!Files.isRegularFile(stateFile) || !Files.isReadable(stateFile)) {
+            throw new IllegalStateException(
+                    "Sidecar state path is not a readable regular file: " + stateFile);
         }
         SidecarState state;
         try {

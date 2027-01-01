@@ -18,6 +18,7 @@ import dev.schaefer.immich.manifest.AtomicFiles;
 import dev.schaefer.immich.sidecar.domain.ErrorMessages;
 import dev.schaefer.immich.sidecar.domain.PreparedImage;
 import dev.schaefer.immich.sidecar.domain.PresentationMode;
+import dev.schaefer.immich.sidecar.ports.CleanupAsset;
 import dev.schaefer.immich.sidecar.ports.CleanupOutcome;
 import dev.schaefer.immich.sidecar.ports.CleanupRequest;
 import dev.schaefer.immich.sidecar.ports.UploadOutcome;
@@ -50,6 +51,10 @@ import tools.jackson.databind.ObjectMapper;
 /**
  * Upload adapter for Aura's unofficial app API. Kept thin: HTTP and S3/Cognito transport live
  * behind {@link AuraHttpClient} and {@link AuraS3Uploader} seams so tests use fakes only.
+ *
+ * <p>Cleanup and inventory are driven by sidecar tracked state, not by the frame's {@code
+ * num_assets} counter or an asset-listing scan; the completed spike confirmed {@code num_assets}
+ * is stale and that full listings require {@code filter=all}, so no listing endpoint is used here.
  */
 public final class AuraApiUploadAdapter implements UploadPort {
 
@@ -61,6 +66,9 @@ public final class AuraApiUploadAdapter implements UploadPort {
     private static final String JPEG_FILE_EXTENSION = ".jpg";
     private static final DateTimeFormatter TAKEN_AT_FORMAT = DateTimeFormatter
             .ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'", Locale.ROOT)
+            .withZone(ZoneOffset.UTC);
+    private static final DateTimeFormatter UPDATE_TAKEN_AT_FORMAT = DateTimeFormatter
+            .ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT)
             .withZone(ZoneOffset.UTC);
 
     private final AuraApiConfig config;
@@ -105,6 +113,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
             if (outcome.status() != ItemStatus.FAILED
                     && outcome.sinkAssetId() != null
                     && !outcome.sinkAssetId().isBlank()) {
+                updateTakenAt(session, outcome.sinkAssetId(), capturedAt);
                 applyPresentation(session, outcome.sinkAssetId(), request.localIdentifier(), image);
             }
             return outcome;
@@ -120,18 +129,20 @@ public final class AuraApiUploadAdapter implements UploadPort {
     @Override
     public CleanupOutcome cleanup(CleanupRequest request) {
         Objects.requireNonNull(request, "request");
-        List<String> sinkAssetIds = request.sinkAssetIds().stream()
-                .filter(id -> id != null && !id.isBlank())
-                .sorted()
+        List<CleanupAsset> targets = request.assets().stream()
+                .filter(asset -> asset != null && asset.sinkAssetId() != null && !asset.sinkAssetId().isBlank())
+                .sorted((left, right) -> left.sinkAssetId().compareTo(right.sinkAssetId()))
                 .toList();
-        if (sinkAssetIds.isEmpty()) {
+        Set<String> sinkAssetIds = targets.stream().map(CleanupAsset::sinkAssetId).collect(
+                java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+        if (targets.isEmpty()) {
             return CleanupOutcome.success(Set.of());
         }
         if (!Manifest.SINK_ID.equals(request.sinkId())) {
             return CleanupOutcome.failure(
                     "Unsupported sinkId for Aura cleanup: " + request.sinkId(),
                     Set.of(),
-                    Set.copyOf(sinkAssetIds));
+                    sinkAssetIds);
         }
         try {
             Session session = resolveSession();
@@ -139,17 +150,17 @@ public final class AuraApiUploadAdapter implements UploadPort {
             Set<String> removed = new LinkedHashSet<>();
             Set<String> failed = new LinkedHashSet<>();
             String firstError = null;
-            for (int index = 0; index < sinkAssetIds.size(); index++) {
-                String sinkAssetId = sinkAssetIds.get(index);
+            for (int index = 0; index < targets.size(); index++) {
+                CleanupAsset target = targets.get(index);
                 try {
-                    removeAsset(session, sinkAssetId);
-                    removed.add(sinkAssetId);
+                    removeAsset(session, target);
+                    removed.add(target.sinkAssetId());
                 } catch (RuntimeException failure) {
                     if (firstError == null) {
                         firstError = sanitize(ErrorMessages.message(failure));
                     }
-                    for (String remaining : sinkAssetIds.subList(index, sinkAssetIds.size())) {
-                        failed.add(remaining);
+                    for (CleanupAsset remaining : targets.subList(index, targets.size())) {
+                        failed.add(remaining.sinkAssetId());
                     }
                     break;
                 }
@@ -165,13 +176,19 @@ public final class AuraApiUploadAdapter implements UploadPort {
             return CleanupOutcome.failure(
                     sanitize(ErrorMessages.message(failure)),
                     Set.of(),
-                    Set.copyOf(sinkAssetIds));
+                    sinkAssetIds);
         }
     }
 
-    private void removeAsset(Session session, String sinkAssetId) {
+    private void removeAsset(Session session, CleanupAsset target) {
+        String localIdentifier = target.localIdentifier();
+        if (localIdentifier == null || localIdentifier.isBlank()) {
+            throw new AuraApiException(
+                    "Aura remove_asset requires a local_identifier for sink asset "
+                            + target.sinkAssetId());
+        }
         Map<String, Object> asset = new LinkedHashMap<>();
-        asset.put("asset_id", sinkAssetId);
+        asset.put("asset_local_identifier", localIdentifier);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("assets", List.of(asset));
         String path = "/frames/" + encodePathSegment(config.frameId()) + "/remove_asset.json";
@@ -355,8 +372,8 @@ public final class AuraApiUploadAdapter implements UploadPort {
         asset.put("local_identifier", request.localIdentifier());
         asset.put("location", null);
         asset.put("md5_hash", md5Base64(image.bytes()));
-        asset.put("modified_at", takenAt);
-        asset.put("orientation", isLandscape(image) ? "landscape" : "portrait");
+        asset.put("modified_at", null);
+        asset.put("orientation", 1);
         asset.put("selected", true);
         asset.put("taken_at", takenAt);
         asset.put("upload_priority", 0);
@@ -372,6 +389,20 @@ public final class AuraApiUploadAdapter implements UploadPort {
         return parseBatchUpdateOutcome(root, request.localIdentifier());
     }
 
+    private void updateTakenAt(Session session, String sinkAssetId, Instant capturedAt) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("id", sinkAssetId);
+        body.put("taken_at", UPDATE_TAKEN_AT_FORMAT.format(capturedAt));
+        body.put("taken_at_granularity", null);
+        AuraHttpResponse response = send(session, "POST", "/assets/update_taken_at_date.json", toJson(body));
+        JsonNode root = requireJsonSuccess(response, "Aura update_taken_at_date");
+        JsonNode asset = root.get("asset");
+        if (asset == null || !asset.isObject()) {
+            throw new AuraApiException(
+                    "Aura update_taken_at_date response did not include an asset object");
+        }
+    }
+
     private void applyPresentation(
             Session session,
             String sinkAssetId,
@@ -383,7 +414,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
         String rect = mode == PresentationMode.CROP
                 ? AuraCropGeometry.centeredCropRect(
                         image.width(), image.height(), AuraCropGeometry.ASPEN_FRAME_ASPECT_RATIO)
-                : AuraCropGeometry.fullImageRect();
+                : AuraCropGeometry.fullImageRect(image.width(), image.height());
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("id", sinkAssetId);
         body.put("local_identifier", localIdentifier);

@@ -16,6 +16,7 @@ import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraHttpRequest;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraHttpResponse;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3Uploader;
 import dev.schaefer.immich.sidecar.domain.PreparedImage;
+import dev.schaefer.immich.sidecar.ports.CleanupAsset;
 import dev.schaefer.immich.sidecar.ports.CleanupOutcome;
 import dev.schaefer.immich.sidecar.ports.CleanupRequest;
 import dev.schaefer.immich.sidecar.ports.UploadOutcome;
@@ -94,7 +95,7 @@ class AuraApiRedactionTest {
         assertTrue(Files.isRegularFile(cacheFile));
 
         CleanupOutcome cleanupOutcome = new AuraApiUploadAdapter(config, httpClient, failingS3Uploader())
-                .cleanup(new CleanupRequest("aura", Set.of("sink-old")));
+                .cleanup(new CleanupRequest("aura", List.of(new CleanupAsset("sink-old", "local-old"))));
 
         assertFalse(cleanupOutcome.success());
         assertTrue(cleanupOutcome.error().contains("500"), cleanupOutcome.error());

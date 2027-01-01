@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # One-shot scheduled orchestration for the NAS:
-#   1. If a staging manifest exists, run the sidecar first to retry any open batch.
+#   1. If a staging manifest exists and --discard-open-batch was not passed, run the
+#      sidecar first to retry any open batch. With --discard-open-batch the pre-run
+#      sidecar is skipped so a persistently failing batch cannot block the curator
+#      from discarding it.
 #   2. Run the curator. Exit code 3 (open batch / expected skip) is not a failure.
 #   3. Run the sidecar again only when the curator created a new batch (manifest batchId changed).
 #
@@ -113,7 +116,18 @@ record_rc() {
   esac
 }
 
-if [[ -f "$MANIFEST_FILE" ]]; then
+discard_open_batch=0
+for arg in "$@"; do
+  case "$arg" in
+    --discard-open-batch)
+      discard_open_batch=1
+      ;;
+  esac
+done
+
+if [[ "$discard_open_batch" -eq 1 ]]; then
+  log "--discard-open-batch requested; skipping pre-run sidecar retry so the curator can handle the discard"
+elif [[ -f "$MANIFEST_FILE" ]]; then
   log "manifest found at $MANIFEST_FILE; running sidecar to retry any open batch"
   sidecar_rc=0
   if run_sidecar; then

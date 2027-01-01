@@ -6,9 +6,11 @@ applications run as one-shot jobs orchestrated by a NAS cron wrapper; there is n
 long-running daemon or watcher.
 
 See [docs/adr/0002-aura-integration.md](docs/adr/0002-aura-integration.md) for the
-integration design, [GLOSSARY.md](GLOSSARY.md) for vocabulary, and
+integration design, [GLOSSARY.md](GLOSSARY.md) for vocabulary,
+[docs/spikes/aura-spike-results.md](docs/spikes/aura-spike-results.md) for the
+completed manual Aura Aspen spike results and adapter deviations (D1-D8), and
 [docs/spikes/aura-spike-runbook.md](docs/spikes/aura-spike-runbook.md) for the
-manual Aura spike (still pending human execution against a real frame).
+spike runbook.
 
 ## Requirements
 
@@ -66,9 +68,12 @@ build), creates a temporary schema-v1 manifest and staged JPEG, and checks:
 - Missing/unknown adapter and `aura-api` with missing credentials: exit `1` with no fallback export.
 
 This verification runs with synthetic fixture data only; it does not exercise live
-Immich or Aura and does not validate the unofficial Aura API. The manual spike in
-[docs/spikes/aura-spike-runbook.md](docs/spikes/aura-spike-runbook.md) remains the
-only live Aura verification.
+Immich or Aura. The manual spike against a real Aspen was completed on 2027-01-01;
+its observed behavior and deviations are recorded in
+[docs/spikes/aura-spike-results.md](docs/spikes/aura-spike-results.md). Automated
+tests and this script remain fixture/fake-only and make no live Aura calls. The spike
+did not observe 401/475/429 error response shapes (T8), so those paths remain based
+on conservative community observations.
 
 ## Container images
 
@@ -77,10 +82,13 @@ only live Aura verification.
 | `ghcr.io/schaefer-peter/immich-frame-curator` | `linux/amd64` | `.github/workflows/publish-curator.yml` |
 | `ghcr.io/schaefer-peter/aura-sync-sidecar` | `linux/amd64` | `.github/workflows/publish-sidecar.yml` |
 
-Both publish workflows run on pushes to `main` and on `workflow_dispatch`, log in to
-GHCR with `GITHUB_TOKEN`, and push `sha-<short>` tags plus `latest` on the default
-branch. Pull requests do not publish images; CI builds both images without pushing to
-validate the Containerfiles.
+Both publish workflows are gated on a successful CI run for `main` (`workflow_run`
+completion of the `CI` workflow with conclusion `success` and push event, checking out
+the CI commit's `head_sha`) and can also be triggered manually with `workflow_dispatch`
+on a chosen ref. They log in to GHCR with `GITHUB_TOKEN` and push `sha-<short>` tags
+computed from that checked-out commit's SHA, plus `latest` only when the branch is the
+default branch. Pull requests never trigger image publishing; CI builds both images
+without pushing to validate the Containerfiles.
 
 Local image builds from the repository root:
 
@@ -137,7 +145,7 @@ Sidecar defaults (from `aura-sync-sidecar/src/main/resources/application.propert
 | Environment | Default | Purpose |
 | --- | --- | --- |
 | `SIDECAR_STAGING_DIR` | `/staging` | Staging volume mount (read-only in the sidecar) |
-| `SIDECAR_STATE_DIR` | `/state` | Writable state volume (`sidecar/state.json`, `sidecar/aura-token.json`, `results/`) |
+| `SIDECAR_STATE_DIR` | `/state` | Writable state volume (`sidecar/state.json`, `sidecar/run.lock`, `sidecar/aura-token.json`, `results/`) |
 | `SIDECAR_EXPORT_DIR` | `/export` | Writable manual-export volume |
 | `SIDECAR_ADAPTER` | unset | **Required explicitly**: `aura-api`, `manual-export`, or `dry-run` |
 | `SIDECAR_UPLOAD_DELAY_BETWEEN_ASSETS_MS` | `2000` | Sequential upload delay between assets |
@@ -160,8 +168,10 @@ Sidecar defaults (from `aura-sync-sidecar/src/main/resources/application.propert
 | `AURA_PASSWORD` | unset | Required when `AURA_LOGIN_ENABLED=true` |
 
 Secrets are supplied through environment variables or a local `chmod 600` `.env`
-file; never commit real secrets. `.env` and secret-like files are ignored by both
-`.gitignore` and `.dockerignore`, and no secrets are baked into images or
+file; never commit real secrets. `.env`, `.env.*`, key/PEM files, `secrets/`,
+`api-keys/`, runtime `data/`/`staging/` directories, state/token files and logs are
+ignored by both `.gitignore` and `.dockerignore` at the repository root and at nested
+paths, and no secrets are baked into images or
 `docker-compose.yml`. The Java processes read environment variables (not Docker
 secret files); if an operator stores values in Docker secrets, export them into the
 environment before invoking Compose. There is no silent fallback: a missing required
@@ -248,20 +258,24 @@ the host:
 
 1. If `/staging/manifest.json` does **not** exist, skip the pre-run sidecar (there is
    no batch to retry).
-2. If a manifest exists, run the sidecar first to retry any open batch.
+2. If `--discard-open-batch` was passed, skip the pre-run sidecar entirely even when a
+   manifest exists, and still forward the flag to the curator. The operator is
+   explicitly abandoning the current batch, so a persistently failing sidecar
+   (including exit `1`) must not block the curator from discarding it.
+3. Otherwise, if a manifest exists, run the sidecar first to retry any open batch.
    - exit `0` (success/skipped): continue.
    - exit `2` (partial): log it, remember the partial outcome, and continue; the
      curator will normally report the open batch.
    - exit `1` (fatal/config/validation) or any other code: abort with exit `1` before
      curation so a broken sidecar configuration does not accumulate new batches.
-3. Run the curator.
+4. Run the curator.
    - exit `0`: completed. Record the manifest `batchId` before and after the curator
      run; the curator may create a new batch, skip because today's run already
      happened, or find no candidates.
    - exit `3`: open-batch skip, treated as an expected success (not a failure); no
      post-run sidecar.
    - exit `1` or other: failure; no post-run sidecar.
-4. Run the sidecar again **only** when the curator exited `0` and the manifest
+5. Run the sidecar again **only** when the curator exited `0` and the manifest
    `batchId` is present and changed from the value before the curator run. A missing
    or unchanged manifest means no new batch, so the post-run sidecar is skipped.
    - post-sidecar exit `2` -> overall exit `2`; exit `1`/other -> overall exit `1`.
@@ -282,7 +296,9 @@ and `EXPORT_HOST_DIR` come from the environment or compose's `.env` file next to
 exports default host-dir values that would override custom `.env` paths. If neither the
 environment nor `.env` sets a staging dir, it defaults to `./data/staging` relative to the
 compose directory. All wrapper arguments are forwarded to the curator, e.g.
-`scripts/run-curation.sh --discard-open-batch`.
+`scripts/run-curation.sh --discard-open-batch`; when `--discard-open-batch` is present the
+wrapper skips the pre-run sidecar so a failing sidecar cannot prevent the curator from
+discarding the open batch.
 
 Example Synology Task Scheduler / cron entry (run daily at 06:00 and keep a log):
 
@@ -293,7 +309,8 @@ Example Synology Task Scheduler / cron entry (run daily at 06:00 and keep a log)
 The wrapper tests (`bash scripts/test-run-curation.sh`) cover missing manifests,
 open-batch retry followed by curator exit `3`, new-batch post-sidecar execution,
 same-day/no-new-batch skips, partial/fatal sidecar handling, curator errors, flag
-forwarding, custom `.env` host-dir handling without overriding Compose values, and
+forwarding including skipping a failing pre-run sidecar with `--discard-open-batch`,
+custom `.env` host-dir handling without overriding Compose values, and
 assert that Compose requires an explicit adapter and mounts staging read-only for the
 sidecar. `scripts/verify-e2e.sh` runs in CI against the built sidecar jar with synthetic
 fixtures only.
@@ -310,6 +327,10 @@ fixtures only.
   `cleanupStatus` (`skipped`, `succeeded`, `failed`) and `cleanupError`; legacy results
   without those fields parse as `skipped`/null. Sidecar tracking state is
   `/state/sidecar/state.json`.
+- A sidecar run holds an exclusive OS file lock at `/state/sidecar/run.lock` for its
+  duration. If another sidecar process is already running against the same state volume,
+  the second exits `1` with a clear "already in progress" error and writes no state or
+  results; the OS releases the lock on normal exit or crash, so no stale lock remains.
 - A missing result for the current manifest, or a `partial`/`failed` result, is an
   open batch. The curator refuses to create a new batch (`3`) until the sidecar
   succeeds/retries or an operator runs `--discard-open-batch`. Discard records the
@@ -339,17 +360,26 @@ Exit codes:
 | Component | `0` | `1` | `2` | `3` |
 | --- | --- | --- | --- | --- |
 | Curator | Completed (new batch or skip/no-selection/dry-run) | Error | — | Skipped because a batch is open |
-| Sidecar | Success or skipped (already successful/discarded batch; cleanup failure stays `0` on an accepted batch) | Fatal/config/validation error (or failed result) | Partial upload (open batch remains) | — |
+| Sidecar | Success or skipped (already successful/discarded batch; cleanup failure stays `0` on an accepted batch) | Fatal/config/validation error, overlapping run lock, or failed result | Partial upload (open batch remains) | — |
 | Wrapper | Success or expected skip | Fatal error | Partial upload | — |
 
 ## Aura API status
 
-The Aura API adapter is implemented behind `UploadPort` from unofficial community
-observations as a provisional, live-gated implementation. The manual spike against a
-real frame is still pending human execution; do not treat private API behavior as
-live-verified, and validate with the manual spike before relying on live uploads. See
-[docs/spikes/aura-spike-runbook.md](docs/spikes/aura-spike-runbook.md) and
-[docs/spikes/aura-spike-results.md](docs/spikes/aura-spike-results.md). Automated
+The Aura API adapter is implemented behind `UploadPort` and aligned with the completed
+manual Aura Aspen spike (`docs/spikes/aura-spike-results.md`). Observed adjustments
+include integer pixel `user_*_rect` crop/fit geometry (`0,0,<width>,<height>` for
+full-image fit and a centered 4:3 pixel crop for landscape), `batch_update` with
+integer `orientation=1` and `modified_at=null`, a separate
+`POST /assets/update_taken_at_date.json` call after each successful upload so
+re-uploads with changed capture dates update `taken_at` (unwrapping its
+`{"asset": {...}, "analytics_optout": ...}` response), and cleanup via
+`POST /frames/{frame_id}/remove_asset.json` with `asset_local_identifier`. SQS
+polling is not used; cleanup and inventory rely on tracked sidecar state rather than
+the frame's stale `num_assets` counter (listing requires `filter=all` per the spike).
+The spike did not observe 401/475/429 error response shapes (T8), so auth-failure and
+rate-limit handling remains conservative and based on community observations. See
+[docs/spikes/aura-spike-results.md](docs/spikes/aura-spike-results.md) and
+[docs/spikes/aura-spike-runbook.md](docs/spikes/aura-spike-runbook.md). Automated
 tests and `scripts/verify-e2e.sh` use fakes/fixtures only and make no live Aura,
 S3, Cognito, or Immich calls.
 

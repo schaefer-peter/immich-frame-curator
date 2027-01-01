@@ -33,9 +33,12 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -213,7 +216,7 @@ class SidecarMainTest {
         assertEquals(
                 List.of("results", "sidecar"),
                 directoryNames(stateDir));
-        assertEquals(List.of("state.json"), directoryNames(stateDir.resolve("sidecar")));
+        assertEquals(List.of("run.lock", "state.json"), directoryNames(stateDir.resolve("sidecar")));
         assertEquals(List.of("batch-1.json"), directoryNames(stateDir.resolve("results")));
     }
 
@@ -543,6 +546,165 @@ class SidecarMainTest {
         assertFalse(Files.exists(missingState.resolve("results/batch-1.json")));
     }
 
+    @Test
+    void unexpectedArgumentExitsFatalWithUsage() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        writeFixture(stagingDir, "batch-1", List.of("asset-a"));
+        TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("dry-run"));
+        ManifestReader manifestReader = new ManifestReader(objectMapper);
+        JsonSidecarStateStore stateStore = new JsonSidecarStateStore(config.stateDir());
+        FileBatchResultStore resultStore = new FileBatchResultStore(config.stateDir());
+        SidecarService service = new SidecarService(
+                manifestReader,
+                stateStore,
+                resultStore,
+                Clock.fixed(NOW, ZoneOffset.UTC),
+                new SidecarRunSettings(0, 3, List.of(0L, 0L, 0L), 1.0),
+                millis -> { });
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        SidecarMain main = new SidecarMain(
+                config,
+                service,
+                new UploadPortFactory(),
+                new PrintStream(out, true, StandardCharsets.UTF_8),
+                new PrintStream(err, true, StandardCharsets.UTF_8));
+
+        int exitCode = main.run("--unexpected", "value");
+
+        assertEquals(1, exitCode);
+        String error = err.toString(StandardCharsets.UTF_8);
+        assertTrue(error.contains("Unknown argument: --unexpected value"), error);
+        assertTrue(error.contains("Usage: aura-sync-sidecar"), error);
+        assertFalse(Files.exists(stateDir.resolve("sidecar/run.lock")));
+    }
+
+    @Test
+    void adapterCreationFailureWithNullMessagePrintsExceptionTypeCauseChainAndRedactsSecrets()
+            throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        Path exportDir = tempDir.resolve("export");
+        writeFixture(stagingDir, "batch-1", List.of("asset-a"));
+        SidecarConfig config = TestSidecarConfigs.aura(
+                stagingDir,
+                stateDir,
+                exportDir,
+                "frame-1",
+                "frame-1",
+                "user-1",
+                "token-secret",
+                false,
+                "operator@example.test",
+                "pw-secret-123",
+                null);
+        UploadPortFactory factory = new UploadPortFactory() {
+            @Override
+            public UploadPort create(Optional<String> configuredAdapter) {
+                throw new IllegalStateException(
+                        null,
+                        new IllegalArgumentException(
+                                "config failed for token-secret and pw-secret-123"));
+            }
+        };
+
+        RunResult run = runMain(config, factory);
+
+        assertEquals(1, run.exitCode(), run.err());
+        assertTrue(run.err().contains("Sidecar configuration error:"), run.err());
+        assertTrue(run.err().contains("java.lang.IllegalStateException"), run.err());
+        assertTrue(run.err().contains("caused by:"), run.err());
+        assertTrue(run.err().contains("java.lang.IllegalArgumentException"), run.err());
+        assertTrue(run.err().contains("***REDACTED***"), run.err());
+        assertFalse(run.err().contains("token-secret"), run.err());
+        assertFalse(run.err().contains("pw-secret-123"), run.err());
+        assertFalse(Files.exists(stateDir.resolve("sidecar/state.json")));
+    }
+
+    @Test
+    void serviceFailureWithNullMessagePrintsExceptionTypeAndCauseChainAndReleasesLock()
+            throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        Path exportDir = tempDir.resolve("export");
+        writeFixture(stagingDir, "batch-1", List.of("asset-a"));
+        SidecarConfig config = TestSidecarConfigs.aura(
+                stagingDir,
+                stateDir,
+                exportDir,
+                "frame-1",
+                "frame-1",
+                "user-1",
+                "token-secret",
+                false,
+                "operator@example.test",
+                "pw-secret-123",
+                null);
+        ManifestReader throwingReader = new ManifestReader() {
+            @Override
+            public Manifest readAndValidate(Path ignored) {
+                throw new IllegalStateException(
+                        null, new RuntimeException("service failed token-secret"));
+            }
+        };
+        UploadPortFactory factory = new UploadPortFactory() {
+            @Override
+            public UploadPort create(Optional<String> configuredAdapter) {
+                return new dev.schaefer.immich.sidecar.adapters.upload.DryRunUploadAdapter();
+            }
+        };
+        RunResult run = runMain(config, factory, throwingReader);
+
+        assertEquals(1, run.exitCode(), run.err());
+        assertTrue(run.err().contains("Sidecar run failed:"), run.err());
+        assertTrue(run.err().contains("java.lang.IllegalStateException"), run.err());
+        assertTrue(run.err().contains("caused by:"), run.err());
+        assertTrue(run.err().contains("java.lang.RuntimeException"), run.err());
+        assertTrue(run.err().contains("***REDACTED***"), run.err());
+        assertFalse(run.err().contains("token-secret"), run.err());
+        assertFalse(run.err().contains("null"), run.err());
+
+        Path lockFile = stateDir.resolve("sidecar/run.lock");
+        try (FileChannel channel = FileChannel.open(
+                        lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                FileLock lock = channel.tryLock()) {
+            assertNotNull(lock, "sidecar run lock must be released after failure");
+        }
+    }
+
+    @Test
+    void overlappingRunLockFailsClearlyWithoutMutatingStateOrResultsAndReleasesAfterRun()
+            throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        writeFixture(stagingDir, "batch-1", List.of("asset-a"));
+        TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("dry-run"));
+        Path lockFile = stateDir.resolve("sidecar/run.lock");
+        Files.createDirectories(lockFile.getParent());
+
+        try (FileChannel channel = FileChannel.open(
+                        lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                FileLock heldLock = channel.tryLock()) {
+            assertNotNull(heldLock);
+            RunResult blocked = runMain(config, new UploadPortFactory());
+
+            assertEquals(1, blocked.exitCode(), blocked.err());
+            assertTrue(blocked.err().contains("Another sidecar run is already in progress"), blocked.err());
+            assertFalse(Files.exists(stateDir.resolve("sidecar/state.json")));
+            assertFalse(Files.exists(stateDir.resolve("results/batch-1.json")));
+        }
+
+        RunResult completed = runMain(config, new UploadPortFactory());
+
+        assertEquals(0, completed.exitCode(), completed.err());
+        assertTrue(Files.exists(stateDir.resolve("sidecar/state.json")));
+        try (FileChannel channel = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+                FileLock lock = channel.tryLock()) {
+            assertNotNull(lock, "sidecar run lock must be released after a normal run");
+        }
+    }
+
     private void assertFatalRejection(Path stagingDir, Path stateDir, String expectedError) {
         TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("dry-run"));
 
@@ -595,8 +757,12 @@ class SidecarMainTest {
                         3000)));
     }
 
-    private RunResult runMain(TestConfig config, UploadPortFactory factory) {
-        ManifestReader manifestReader = new ManifestReader(objectMapper);
+    private RunResult runMain(SidecarConfig config, UploadPortFactory factory) {
+        return runMain(config, factory, new ManifestReader(objectMapper));
+    }
+
+    private RunResult runMain(
+            SidecarConfig config, UploadPortFactory factory, ManifestReader manifestReader) {
         JsonSidecarStateStore stateStore = new JsonSidecarStateStore(config.stateDir());
         FileBatchResultStore resultStore = new FileBatchResultStore(config.stateDir());
         SidecarService service = new SidecarService(
