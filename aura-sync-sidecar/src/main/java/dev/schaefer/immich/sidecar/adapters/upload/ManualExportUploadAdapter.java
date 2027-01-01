@@ -51,6 +51,11 @@ public final class ManualExportUploadAdapter implements UploadPort {
     }
 
     @Override
+    public boolean supportsCleanup() {
+        return false;
+    }
+
+    @Override
     public UploadOutcome upload(UploadRequest request) {
         Objects.requireNonNull(request, "request");
         try {

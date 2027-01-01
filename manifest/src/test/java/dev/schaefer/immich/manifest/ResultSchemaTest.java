@@ -1,6 +1,7 @@
 package dev.schaefer.immich.manifest;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -156,6 +157,40 @@ class ResultSchemaTest {
         assertEquals("failed", root.get("cleanupStatus").asString());
         assertEquals("remove_asset failed for sink-old", root.get("cleanupError").asString());
         assertEquals(result, objectMapper.readValue(json, BatchResult.class));
+    }
+
+    @Test
+    void dryRunFlagIsBackwardCompatibleAndSerialized() {
+        BatchResult legacy = objectMapper.readValue(
+                """
+                {
+                  "schemaVersion": 1,
+                  "batchId": "batch-old",
+                  "status": "success",
+                  "startedAt": "2026-12-22T12:00:00Z",
+                  "finishedAt": "2026-12-22T12:05:00Z",
+                  "items": []
+                }
+                """,
+                BatchResult.class);
+        assertFalse(legacy.dryRun());
+
+        BatchResult dryRun = objectMapper.readValue(
+                """
+                {
+                  "schemaVersion": 1,
+                  "batchId": "batch-dry",
+                  "status": "success",
+                  "dryRun": true,
+                  "startedAt": "2026-12-22T12:00:00Z",
+                  "finishedAt": "2026-12-22T12:05:00Z",
+                  "items": []
+                }
+                """,
+                BatchResult.class);
+        assertEquals(true, dryRun.dryRun());
+        JsonNode json = objectMapper.readTree(objectMapper.writeValueAsString(dryRun));
+        assertEquals(true, json.get("dryRun").asBoolean());
     }
 
     @Test

@@ -110,7 +110,11 @@ final class CuratorStateTransitions {
         if (result.isEmpty()) {
             return true;
         }
-        BatchStatus status = result.get().status();
+        BatchResult batchResult = result.get();
+        if (batchResult.dryRun()) {
+            return true;
+        }
+        BatchStatus status = batchResult.status();
         return status == BatchStatus.PARTIAL || status == BatchStatus.FAILED;
     }
 

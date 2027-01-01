@@ -63,8 +63,11 @@ Quarkus dev mode: `./gradlew :curator:quarkusDev` (or the sidecar equivalent).
 `verify-e2e.sh` builds the sidecar jar (set `SKIP_BUILD=1` to reuse an existing
 build), creates a temporary schema-v1 manifest and staged JPEG, and checks:
 
-- `SIDECAR_ADAPTER=dry-run`: exit `0`, per-batch result and sidecar state files, no export files.
+- `SIDECAR_ADAPTER=dry-run`: exit `0`, marked per-batch result (`dryRun=true`, `cleanupStatus=skipped`)
+  and no sidecar state or export files; a subsequent real adapter run on the same batch still uploads.
 - `SIDECAR_ADAPTER=manual-export`: exit `0`, prepared JPEG plus `result.json` in the export volume.
+- Operator-readable outputs (`0644`) for results and exports; token cache stays `0600`.
+- A discarded batch with missing staged files short-circuits to exit `0` before manifest validation.
 - Missing/unknown adapter and `aura-api` with missing credentials: exit `1` with no fallback export.
 
 This verification runs with synthetic fixture data only; it does not exercise live
@@ -86,9 +89,11 @@ Both publish workflows are gated on a successful CI run for `main` (`workflow_ru
 completion of the `CI` workflow with conclusion `success` and push event, checking out
 the CI commit's `head_sha`) and can also be triggered manually with `workflow_dispatch`
 on a chosen ref. They log in to GHCR with `GITHUB_TOKEN` and push `sha-<short>` tags
-computed from that checked-out commit's SHA, plus `latest` only when the branch is the
-default branch. Pull requests never trigger image publishing; CI builds both images
-without pushing to validate the Containerfiles.
+computed from that checked-out commit's SHA. `latest` is pushed only for a successful
+`main` push CI `workflow_run` whose checked-out SHA is still the current head of the
+default branch, so manual dispatches never tag `latest` and re-running an older CI run
+cannot move `latest` backwards. Pull requests never trigger image publishing; CI builds
+both images without pushing to validate the Containerfiles.
 
 Local image builds from the repository root:
 
@@ -132,12 +137,20 @@ Curator defaults (from `curator/src/main/resources/application.properties`):
 | `CURATOR_INCLUDE_FAVORITES_ONLY` | `false` | Restrict selection to favorites |
 | `CURATOR_EXCLUDE_VIDEOS` | `true` | Exclude video assets |
 | `CURATOR_EXCLUDE_SCREENSHOTS` | `true` | Exclude screenshot assets by filename |
-| `CURATOR_EXCLUDED_EXTENSIONS` | `nef,cr2,cr3,arw,dng,rw2,orf,raf,pef,srw` | Comma-separated filename extensions to exclude |
+| `CURATOR_EXCLUDED_EXTENSIONS` | `nef,cr2,cr3,arw,dng,rw2,orf,raf,pef,srw,heic,heif,webp,avif,jxl` | Comma-separated filename extensions to exclude |
 | `CURATOR_MIN_WIDTH` | `800` | Minimum width filter (portrait-aware) |
 | `CURATOR_MIN_HEIGHT` | `600` | Minimum height filter (portrait-aware) |
 | `CURATOR_PREFERRED_WIDTH` | `1600` | Preferred frame width (Aura Aspen: 1600 px) |
 | `CURATOR_PREFERRED_HEIGHT` | `1200` | Preferred frame height (Aura Aspen: 1200 px) |
 | `CURATOR_CLEANUP_POLICY` | `replace-tracked` | Manifest cleanup policy: `replace-tracked` (default) or `none` |
+
+The sidecar decodes originals with Java ImageIO plus the TwelveMonkeys JPEG/TIFF
+plugins, so the supported original formats are JPEG, PNG, GIF, BMP, WBMP, and TIFF.
+HEIC/HEIF, WebP, AVIF, JXL, and camera RAW formats are excluded by default through
+`CURATOR_EXCLUDED_EXTENSIONS`; re-enabling an extension the sidecar cannot decode
+will make that item fail preparation and leave the batch partial until excluded or
+discarded. Assets with missing or non-positive dimensions are skipped during staging
+and removed from pending uploads instead of failing the curation run.
 
 CLI flags: `--dry-run` and `--discard-open-batch`.
 
@@ -302,10 +315,13 @@ compose directory. All wrapper arguments are forwarded to the curator, e.g.
 wrapper skips the pre-run sidecar so a failing sidecar cannot prevent the curator from
 discarding the open batch.
 
-Example Synology Task Scheduler / cron entry (run daily at 06:00 and keep a log):
+Example Synology Task Scheduler / cron entry (run daily at 06:00 and keep a log).
+`data/` is owned by uid `10001`, so write the log to a directory owned by the cron
+user instead of `data/`; create it first, for example
+`sudo mkdir -p /volume1/docker/immich-frame-curator/logs && sudo chown <cron-user>:<cron-user> /volume1/docker/immich-frame-curator/logs`:
 
 ```cron
-0 6 * * * /volume1/docker/immich-frame-curator/scripts/run-curation.sh >> /volume1/docker/immich-frame-curator/data/run-curation.log 2>&1
+0 6 * * * /volume1/docker/immich-frame-curator/scripts/run-curation.sh >> /volume1/docker/immich-frame-curator/logs/run-curation.log 2>&1
 ```
 
 The wrapper tests (`bash scripts/test-run-curation.sh`) cover missing manifests,
@@ -315,7 +331,8 @@ forwarding including skipping a failing pre-run sidecar with `--discard-open-bat
 custom `.env` host-dir handling without overriding Compose values, and
 assert that Compose requires an explicit adapter and mounts staging read-only for the
 sidecar. `scripts/verify-e2e.sh` runs in CI against the built sidecar jar with synthetic
-fixtures only.
+fixtures only, and `scripts/test-resolve-source-revision.sh` covers the publish
+workflow revision/latest gating rules.
 
 ## Batch lifecycle, results, and retention
 
@@ -326,9 +343,14 @@ fixtures only.
 - Sidecar results are versioned per-batch files at
   `/state/results/<batchId>.json` (statuses `success`, `partial`, `failed`,
   `discarded`; item statuses `uploaded`, `skipped`, `failed`). Results also record
-  `cleanupStatus` (`skipped`, `succeeded`, `failed`) and `cleanupError`; legacy results
-  without those fields parse as `skipped`/null. Sidecar tracking state is
-  `/state/sidecar/state.json`.
+  `cleanupStatus` (`skipped`, `succeeded`, `failed`), `cleanupError`, and `dryRun`
+  (default `false`; legacy results without these fields parse as `skipped`/null/false).
+  Sidecar tracking state is `/state/sidecar/state.json`.
+- The `dry-run` adapter writes a marked `dryRun=true` result for fixture verification
+  but does not mutate sidecar state, run cleanup (`cleanupStatus=skipped`), or
+  overwrite an existing production result. Real sidecar runs ignore existing dry-run
+  results, and the curator ignores dry-run results for open-batch detection,
+  reconciliation, and staging retention, so a dry run never consumes a batch.
 - A sidecar run holds an exclusive OS file lock at `/state/sidecar/run.lock` for its
   duration. If another sidecar process is already running against the same state volume,
   the second exits `1` with a clear "already in progress" error and writes no state or
@@ -338,25 +360,41 @@ fixtures only.
   succeeds/retries or an operator runs `--discard-open-batch`. Discard records the
   batch in curator state and writes/updates its result file as `discarded` (preserving
   existing items), so the sidecar exits `0` and stops retrying the abandoned manifest
-  even when curation creates no new batch. Partial Aura assets—including assets whose
-  sink ID was created by `batch_update` before a later presentation/date step failed—remain
-  tracked and are cleaned up when a later batch is accepted.
+  even when curation creates no new batch; a discard also bypasses the same-day
+  "already ran" guard so a new batch can be created immediately. The sidecar reads the
+  manifest `batchId` and short-circuits a `discarded` or clean `success` result before
+  validating staged files, so a broken discarded manifest cannot block cron runs.
+  Partial Aura assets—including assets whose sink ID was created by `batch_update`
+  before a later presentation/date step failed—remain tracked and are cleaned up when
+  a later batch is accepted.
+- Sidecar state is loaded and validated before any upload, and tracked sink IDs are
+  persisted after each tracked item so an interrupted batch retains them.
 - Curator reconciles confirmed sidecar uploads into curator state/cooldown only for
   items with a `sinkAssetId`; staging alone does not mark uploads confirmed.
 - Cleanup removes only previously tracked Aura assets not in the accepted current
-  batch, and only when the manifest cleanup policy is `replace-tracked` and the success
-  ratio meets `SIDECAR_CLEANUP_MIN_SUCCESS_RATIO` (`0` disables cleanup). Untracked
-  frame content is never removed. Batch status is based on upload acceptance only: a
-  cleanup failure keeps an accepted batch `success` (exit `0`) while recording
-  `cleanupStatus=failed` and `cleanupError`, logging the failure, and retaining
-  unremoved tracking records so the next sidecar run retries cleanup without
-  re-uploading and updates the result.
+  batch (matched defensively by both `sinkAssetId` and `local_identifier`), and only
+  when the manifest cleanup policy is `replace-tracked`, the adapter performs remote
+  cleanup, and the success ratio meets `SIDECAR_CLEANUP_MIN_SUCCESS_RATIO` (`0`
+  disables cleanup). Untracked frame content is never removed. Permanent per-asset
+  `remove_asset` failures do not stop later targets; auth, network, and rate-limit
+  failures abort and retry remaining targets with the configured attempt/backoff
+  settings. Batch status is based on upload acceptance only: a cleanup failure keeps
+  an accepted batch `success` (exit `0`) while recording `cleanupStatus=failed` and
+  `cleanupError`, logging the failure, and retaining unremoved tracking records so the
+  next sidecar run retries cleanup only—without re-uploading failed/skipped items—and
+  updates the result.
 - Old batch directories under `/staging/batches` are pruned only after the current
   batch has a successful sidecar result; `CURATOR_STAGING_RETENTION` defaults to
   keeping the last successful batch (`1`), while open/partial batches remain for
   retries.
 - Manual export writes prepared JPEGs and `result.json` under
-  `/export/<batchId>/`; it does not track remote Aura assets and cleanup is a no-op.
+  `/export/<batchId>/`; it does not track remote Aura assets and cleanup is a no-op
+  (`cleanupStatus=skipped`). Exported items have no `sinkAssetId`, so they do not
+  enter cooldown and the curator treats their successful batch as closed.
+- Operator-facing outputs (batch results, export files, sidecar/curator state) are
+  written with mode `0644` on POSIX filesystems; the Aura token cache stays `0600`.
+  Fatal sidecar errors print redacted exception types/messages, and a redacted stack
+  trace is emitted at DEBUG log level for the sidecar logger.
 
 Exit codes:
 
@@ -382,7 +420,11 @@ re-uploads with changed capture dates update `taken_at` (unwrapping its
 `{"asset": {...}, "analytics_optout": ...}` response); if that call or `crop.json`
 fails after `batch_update`, the failed outcome keeps the known `sinkAssetId` so the
 sidecar tracks the created asset for later cleanup. Cleanup uses
-`POST /frames/{frame_id}/remove_asset.json` with `asset_local_identifier`. SQS
+`POST /frames/{frame_id}/remove_asset.json` with `asset_local_identifier`. S3
+uploads use path-style URLs (`https://s3.<region>.amazonaws.com/<bucket>/<key>`) with
+SigV4 signing over the same path so dotted buckets such as `images.senseapp.co` do not
+fail TLS hostname verification, and transport failures retain the redacted cause
+class/detail for diagnosis. SQS
 polling is not used; cleanup and inventory rely on tracked sidecar state rather than
 the frame's stale `num_assets` counter (listing requires `filter=all` per the spike).
 The spike did not observe 401/475/429 error response shapes (T8), so auth-failure and

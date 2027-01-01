@@ -62,6 +62,7 @@ public final class BatchLifecycleFiles {
                     .filter(path -> fileName(path).endsWith(BatchResultFiles.RESULT_SUFFIX))
                     .sorted(Comparator.comparing(BatchLifecycleFiles::fileName))
                     .map(this::readResultEntry)
+                    .filter(result -> !result.dryRun())
                     .toList();
         } catch (IOException failure) {
             throw new UncheckedIOException(

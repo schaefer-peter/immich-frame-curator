@@ -335,11 +335,13 @@ public class SeasonalCuratorService {
             state = reconcileSidecarResults(state, sinkId, now);
         }
         Optional<String> manifestBatchId = lifecycle.flatMap(BatchLifecycleFiles::currentManifestBatchId);
-        Optional<BatchResult> currentResult = manifestBatchId.flatMap(
-                id -> lifecycle.flatMap(files -> files.findResult(id)));
+        Optional<BatchResult> currentResult = manifestBatchId
+                .flatMap(id -> lifecycle.flatMap(files -> files.findResult(id)))
+                .filter(result -> !result.dryRun());
         boolean openBatch = manifestBatchId.isPresent()
                 && !state.discardedBatchIds().contains(manifestBatchId.get())
                 && CuratorStateTransitions.isOpenResult(currentResult);
+        boolean discardedThisRun = false;
         if (openBatch && discardOpenBatch) {
             if (!dryRun) {
                 String discardedBatchId = manifestBatchId.orElseThrow();
@@ -348,6 +350,7 @@ public class SeasonalCuratorService {
                 if (lifecycle.isPresent()) {
                     lifecycle.get().markDiscarded(discardedBatchId, currentResult, now);
                 }
+                discardedThisRun = true;
             }
             openBatch = false;
         }
@@ -373,7 +376,7 @@ public class SeasonalCuratorService {
                     .retainedSuccessfulBatchIds(currentBatchId, stagingRetention);
             lifecycle.get().pruneBatchDirectories(retained);
         }
-        if (!dryRun && !force && today.equals(state.lastSuccessfulRunDate())) {
+        if (!dryRun && !force && !discardedThisRun && today.equals(state.lastSuccessfulRunDate())) {
             return new CuratorRunResult(
                     List.of(),
                     new FrameSyncResult(sinkId, false, false, List.of()),

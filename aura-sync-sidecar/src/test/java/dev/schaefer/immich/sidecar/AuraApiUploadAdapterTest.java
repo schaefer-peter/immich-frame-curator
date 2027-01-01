@@ -28,6 +28,7 @@ import dev.schaefer.immich.sidecar.ports.UploadRequest;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Set;
@@ -385,6 +386,11 @@ class AuraApiUploadAdapterTest {
             assertEquals("login-token-secret", request.headers().get("x-token-auth"));
         }
         assertTrue(Files.isRegularFile(cacheFile));
+        if (Files.getFileStore(stateDir).supportsFileAttributeView("posix")) {
+            assertEquals(
+                    "rw-------",
+                    PosixFilePermissions.toString(Files.getPosixFilePermissions(cacheFile)));
+        }
         JsonNode cache = objectMapper.readTree(cacheFile.toFile());
         assertEquals("user-login", cache.get("userId").asString());
         assertEquals("login-token-secret", cache.get("authToken").asString());

@@ -3,6 +3,7 @@ package dev.schaefer.immich.curator.adapters.immich;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
@@ -62,5 +63,44 @@ class ImmichDtosTest {
         assertFalse(asset.isTrashed());
         assertEquals(4032, asset.width());
         assertEquals(3024, asset.height());
+    }
+
+    @Test
+    void deserializesNullableOrMissingDimensionsWithoutFailingTheSearch() throws Exception {
+        String payload = """
+                {
+                  "assets": {
+                    "items": [
+                      {
+                        "id": "asset-null",
+                        "type": "IMAGE",
+                        "originalFileName": "null.jpg",
+                        "fileCreatedAt": "2024-01-03T10:15:30Z",
+                        "isFavorite": false,
+                        "width": null,
+                        "height": null
+                      },
+                      {
+                        "id": "asset-missing",
+                        "type": "IMAGE",
+                        "originalFileName": "missing.jpg",
+                        "fileCreatedAt": "2024-01-03T10:15:30Z",
+                        "isFavorite": false
+                      }
+                    ]
+                  }
+                }
+                """;
+
+        ImmichDtos.SearchResponse response =
+                objectMapper.readValue(payload, ImmichDtos.SearchResponse.class);
+
+        assertEquals(2, response.assets().items().size());
+        assertEquals("asset-null", response.assets().items().get(0).id());
+        assertNull(response.assets().items().get(0).width());
+        assertNull(response.assets().items().get(0).height());
+        assertEquals("asset-missing", response.assets().items().get(1).id());
+        assertNull(response.assets().items().get(1).width());
+        assertNull(response.assets().items().get(1).height());
     }
 }

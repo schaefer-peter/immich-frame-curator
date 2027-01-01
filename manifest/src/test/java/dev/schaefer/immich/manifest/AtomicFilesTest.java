@@ -3,10 +3,12 @@ package dev.schaefer.immich.manifest;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -32,6 +34,23 @@ class AtomicFilesTest {
         try (var entries = Files.list(target.getParent())) {
             assertEquals(List.of(target), entries.toList());
         }
+    }
+
+    @Test
+    void writesOperatorReadableFilesAndKeepsPrivateJsonOwnerOnly() throws IOException {
+        assumeTrue(Files.getFileStore(tempDir).supportsFileAttributeView("posix"));
+
+        Path json = tempDir.resolve("result.json");
+        AtomicFiles.writeJson(json, Map.of("version", 1), objectMapper);
+        assertEquals("rw-r--r--", PosixFilePermissions.toString(Files.getPosixFilePermissions(json)));
+
+        Path bytes = tempDir.resolve("export.jpg");
+        AtomicFiles.writeBytes(bytes, new byte[] {1, 2, 3});
+        assertEquals("rw-r--r--", PosixFilePermissions.toString(Files.getPosixFilePermissions(bytes)));
+
+        Path secret = tempDir.resolve("token.json");
+        AtomicFiles.writePrivateJson(secret, Map.of("token", "secret"), objectMapper);
+        assertEquals("rw-------", PosixFilePermissions.toString(Files.getPosixFilePermissions(secret)));
     }
 
     @Test

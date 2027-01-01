@@ -256,6 +256,39 @@ class LocalStagingSinkTest {
     }
 
     @Test
+    void skipsAssetsWithUnknownOrNonPositiveDimensionsBeforeDownloading() throws IOException {
+        Path stagingDirectory = tempDir.resolve("staging");
+        FakeAssetSource source = new FakeAssetSource(
+                Map.of(
+                        "asset-zero", bytes("zero"),
+                        "asset-null", bytes("null"),
+                        "asset-good", bytes("good")),
+                Set.of());
+        LocalStagingSink sink = new LocalStagingSink(stagingDirectory, objectMapper, source);
+        FrameBatch batch = new FrameBatch(
+                "dimension-batch",
+                List.of(
+                        new FrameAsset("asset-zero", "zero.jpg", CAPTURED_AT, 0, 3000, CAPTURE_DATE),
+                        new FrameAsset("asset-null", "null.jpg", CAPTURED_AT, null, null, CAPTURE_DATE),
+                        asset("asset-good", "good.jpg")),
+                NOW,
+                WINDOW);
+
+        FrameSyncResult result = sink.sync(batch, false, upload -> {
+        });
+
+        assertTrue(result.applied());
+        assertEquals(List.of("asset-good"), result.assetIds());
+        assertEquals(List.of("asset-good"), source.downloadCalls);
+        Manifest manifest = manifestReader.readAndValidate(stagingDirectory);
+        assertEquals(
+                List.of("asset-good"),
+                manifest.items().stream().map(ManifestItem::assetId).toList());
+        assertFalse(Files.exists(stagingDirectory.resolve("batches/dimension-batch/asset-zero.jpg")));
+        assertFalse(Files.exists(stagingDirectory.resolve("batches/dimension-batch/asset-null.jpg")));
+    }
+
+    @Test
     void failsWithoutWritingOrReplacingManifestWhenNoAssetCanBeStaged() throws IOException {
         Path stagingDirectory = tempDir.resolve("staging");
         Files.createDirectories(stagingDirectory);

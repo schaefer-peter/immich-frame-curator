@@ -2,9 +2,11 @@ plugins {
     id("io.quarkus")
 }
 
+val quarkusPlatformVersion = providers.gradleProperty("quarkusPlatformVersion").get()
+
 dependencies {
     implementation(project(":manifest"))
-    implementation(enforcedPlatform("io.quarkus.platform:quarkus-bom:4.0.2.1"))
+    implementation(enforcedPlatform("io.quarkus.platform:quarkus-bom:$quarkusPlatformVersion"))
 
     implementation("io.quarkus:quarkus-arc")
     implementation("io.quarkus:quarkus-jackson")

@@ -18,6 +18,16 @@ public final class DryRunUploadAdapter implements UploadPort {
     }
 
     @Override
+    public boolean dryRun() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsCleanup() {
+        return false;
+    }
+
+    @Override
     public UploadOutcome upload(UploadRequest request) {
         Objects.requireNonNull(request, "request");
         return UploadOutcome.uploaded(null);

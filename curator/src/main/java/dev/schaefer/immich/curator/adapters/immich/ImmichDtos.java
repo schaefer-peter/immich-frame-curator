@@ -39,7 +39,7 @@ public final class ImmichDtos {
             boolean isFavorite,
             Boolean isArchived,
             Boolean isTrashed,
-            int width,
-            int height) {
+            Integer width,
+            Integer height) {
     }
 }

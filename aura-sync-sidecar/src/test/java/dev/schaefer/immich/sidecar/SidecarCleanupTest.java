@@ -22,6 +22,7 @@ import java.time.LocalDate;
 import java.time.ZoneOffset;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import dev.schaefer.immich.sidecar.domain.LocalIdentifiers;
 import dev.schaefer.immich.sidecar.domain.SidecarState;
 import dev.schaefer.immich.sidecar.domain.TrackedAsset;
 import dev.schaefer.immich.sidecar.ports.CleanupAsset;
@@ -380,6 +381,178 @@ class SidecarCleanupTest {
         assertEquals(
                 Set.of("sink-old", "sink-a"),
                 Set.copyOf(state.trackedAssets().stream().map(TrackedAsset::sinkAssetId).toList()));
+    }
+
+    @Test
+    void cleanupRetriesRetryableFailureWithBackoffAndRetriesOnlyRemainingTargets() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        SidecarTestSupport.writeManifest(stagingDir, "batch-cleanup-retryable", List.of("asset-a"));
+        SidecarTestSupport.seedTracked(stateDir, List.of(
+                tracked("batch-old", "asset-old-1", "sink-old-1"),
+                tracked("batch-old", "asset-old-2", "sink-old-2")));
+        List<Long> sleeps = new ArrayList<>();
+        List<CleanupRequest> cleanupRequests = new ArrayList<>();
+        UploadPort port = port(
+                assetId -> UploadOutcome.uploaded("sink-a"),
+                request -> {
+                    cleanupRequests.add(request);
+                    if (cleanupRequests.size() == 1) {
+                        return CleanupOutcome.failure(
+                                "HTTP 429",
+                                Set.of("sink-old-1"),
+                                Set.of("sink-old-2"),
+                                true);
+                    }
+                    return CleanupOutcome.success(sinkIds(request));
+                });
+        SidecarRunSettings settings = new SidecarRunSettings(0, 3, List.of(2500L, 5000L), 1.0);
+
+        SidecarRunResult run = SidecarTestSupport.service(stateDir, settings, sleeps)
+                .run(stagingDir, port);
+
+        assertEquals(0, run.exitCode());
+        assertEquals(CleanupStatus.SUCCEEDED, run.result().cleanupStatus());
+        assertEquals(List.of(2500L), sleeps);
+        assertEquals(2, cleanupRequests.size());
+        assertEquals(
+                List.of(new CleanupAsset("sink-old-2", "local-asset-old-2")),
+                cleanupRequests.get(1).assets());
+        SidecarState state = new JsonSidecarStateStore(stateDir).load();
+        assertEquals(
+                List.of("sink-a"),
+                state.trackedAssets().stream().map(TrackedAsset::sinkAssetId).toList());
+    }
+
+    @Test
+    void cleanupPermanentFailureIsNotRetried() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        SidecarTestSupport.writeManifest(stagingDir, "batch-cleanup-permanent", List.of("asset-a"));
+        SidecarTestSupport.seedTracked(stateDir, List.of(tracked("batch-old", "asset-old", "sink-old")));
+        List<Long> sleeps = new ArrayList<>();
+        List<CleanupRequest> cleanupRequests = new ArrayList<>();
+        UploadPort port = port(
+                assetId -> UploadOutcome.uploaded("sink-a"),
+                request -> {
+                    cleanupRequests.add(request);
+                    return CleanupOutcome.failure(
+                            "remove_asset permanently rejected",
+                            Set.of(),
+                            Set.of("sink-old"),
+                            false);
+                });
+        SidecarRunSettings settings = new SidecarRunSettings(0, 3, List.of(2500L, 5000L), 1.0);
+
+        SidecarRunResult run = SidecarTestSupport.service(stateDir, settings, sleeps)
+                .run(stagingDir, port);
+
+        assertEquals(0, run.exitCode());
+        assertEquals(CleanupStatus.FAILED, run.result().cleanupStatus());
+        assertEquals(1, cleanupRequests.size());
+        assertTrue(sleeps.isEmpty(), sleeps.toString());
+        SidecarState state = new JsonSidecarStateStore(stateDir).load();
+        assertEquals(
+                Set.of("sink-old", "sink-a"),
+                Set.copyOf(state.trackedAssets().stream().map(TrackedAsset::sinkAssetId).toList()));
+    }
+
+    @Test
+    void cleanupExcludesTargetsWhoseLocalIdentifierBelongsToCurrentBatch() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        SidecarTestSupport.writeManifest(stagingDir, "batch-local-guard", List.of("asset-a"));
+        String currentLocalIdentifier = LocalIdentifiers.forAsset("aura", "asset-a");
+        SidecarTestSupport.seedTracked(stateDir, List.of(
+                new TrackedAsset(
+                        "batch-old",
+                        "asset-old-same-local",
+                        currentLocalIdentifier,
+                        "sink-old-same-local",
+                        OLD_UPLOAD),
+                tracked("batch-old", "asset-old-other", "sink-old-other")));
+        List<CleanupRequest> cleanupRequests = new ArrayList<>();
+        UploadPort port = port(
+                assetId -> UploadOutcome.uploaded("sink-a"),
+                request -> {
+                    cleanupRequests.add(request);
+                    return CleanupOutcome.success(sinkIds(request));
+                });
+        SidecarRunSettings settings = new SidecarRunSettings(0, 1, List.of(), 1.0);
+
+        SidecarRunResult run = SidecarTestSupport.service(stateDir, settings, new ArrayList<>())
+                .run(stagingDir, port);
+
+        assertEquals(0, run.exitCode());
+        assertEquals(1, cleanupRequests.size());
+        assertEquals(Set.of("sink-old-other"), sinkIds(cleanupRequests.get(0)));
+    }
+
+    @Test
+    void cleanupRetryAfterSuccessDoesNotReuploadFailedOrSkippedItems() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        SidecarTestSupport.writeManifest(
+                stagingDir, "batch-cleanup-only", List.of("asset-a", "asset-b"));
+        SidecarTestSupport.seedTracked(stateDir, List.of(tracked("batch-old", "asset-old", "sink-old")));
+        SidecarRunSettings settings = new SidecarRunSettings(0, 1, List.of(), 0.5);
+        List<String> firstUploads = new ArrayList<>();
+        List<CleanupRequest> cleanupRequests = new ArrayList<>();
+        UploadPort firstPort = port(
+                assetId -> {
+                    firstUploads.add(assetId);
+                    if ("asset-a".equals(assetId)) {
+                        return UploadOutcome.uploaded("sink-a");
+                    }
+                    return UploadOutcome.failed("permanent upload failure");
+                },
+                request -> {
+                    cleanupRequests.add(request);
+                    return CleanupOutcome.failure(
+                            "cleanup failed", Set.of(), Set.of("sink-old"), false);
+                });
+
+        SidecarRunResult firstRun = SidecarTestSupport.service(
+                        stateDir, new SidecarRunSettings(0, 3, List.of(0L, 0L), 0.5), new ArrayList<>())
+                .run(stagingDir, firstPort);
+
+        assertEquals(0, firstRun.exitCode());
+        assertEquals(BatchStatus.SUCCESS, firstRun.result().status());
+        assertEquals(CleanupStatus.FAILED, firstRun.result().cleanupStatus());
+        assertEquals(List.of("asset-a", "asset-b"), firstUploads);
+        assertEquals(ItemStatus.FAILED, firstRun.result().items().get(1).status());
+        assertEquals(1, cleanupRequests.size());
+
+        List<String> secondUploads = new ArrayList<>();
+        List<CleanupRequest> secondCleanup = new ArrayList<>();
+        UploadPort secondPort = port(
+                assetId -> {
+                    secondUploads.add(assetId);
+                    return UploadOutcome.failed("must not reupload");
+                },
+                request -> {
+                    secondCleanup.add(request);
+                    return CleanupOutcome.success(sinkIds(request));
+                });
+
+        SidecarRunResult secondRun = SidecarTestSupport.service(stateDir, settings, new ArrayList<>())
+                .run(stagingDir, secondPort);
+
+        assertEquals(0, secondRun.exitCode());
+        assertEquals(BatchStatus.SUCCESS, secondRun.result().status());
+        assertEquals(CleanupStatus.SUCCEEDED, secondRun.result().cleanupStatus());
+        assertTrue(secondUploads.isEmpty(), secondUploads.toString());
+        assertEquals(1, secondCleanup.size());
+        assertEquals(Set.of("sink-old"), sinkIds(secondCleanup.get(0)));
+        assertEquals(2, secondRun.result().items().size());
+        assertEquals(ItemStatus.UPLOADED, secondRun.result().items().get(0).status());
+        assertEquals("sink-a", secondRun.result().items().get(0).sinkAssetId());
+        assertEquals(ItemStatus.FAILED, secondRun.result().items().get(1).status());
+        assertEquals("permanent upload failure", secondRun.result().items().get(1).error());
+        SidecarState state = new JsonSidecarStateStore(stateDir).load();
+        assertEquals(
+                List.of("sink-a"),
+                state.trackedAssets().stream().map(TrackedAsset::sinkAssetId).toList());
     }
 
     @Test

@@ -29,6 +29,12 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
 
+      - name: Resolve default branch head
+        id: main
+        run: |
+          head_sha="$(git ls-remote origin "refs/heads/${{ github.event.repository.default_branch }}" | awk '{print $1}')"
+          echo "sha=$head_sha" >> "$GITHUB_OUTPUT"
+
       - name: Resolve source revision
         id: source
         env:
@@ -39,6 +45,7 @@ jobs:
           RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          MAIN_HEAD_SHA: ${{ steps.main.outputs.sha }}
         run: bash scripts/resolve-source-revision.sh
 
       - name: Set up Docker Buildx
@@ -58,7 +65,7 @@ jobs:
           images: ghcr.io/schaefer-peter/aura-sync-sidecar
           tags: |
             type=raw,value=sha-${{ steps.source.outputs.short_sha }}
-            type=raw,value=latest,enable=${{ steps.source.outputs.is_default_branch == 'true' }}
+            type=raw,value=latest,enable=${{ steps.source.outputs.tag_latest == 'true' }}
 
       - name: Build and publish sidecar container image
         uses: docker/build-push-action@v7
