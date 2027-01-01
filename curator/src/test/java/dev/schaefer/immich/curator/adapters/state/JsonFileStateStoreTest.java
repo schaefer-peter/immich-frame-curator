@@ -150,6 +150,73 @@ class JsonFileStateStoreTest {
     }
 
     @Test
+    void roundTripsBatchLifecycleMarkersAndMigratesV3() throws IOException {
+        Path stateFile = tempDir.resolve("state.json");
+        JsonFileStateStore store = new JsonFileStateStore(stateFile, objectMapper);
+        Instant uploadedAt = Instant.parse("2026-12-01T10:05:00Z");
+        CuratorState state = new CuratorState(
+                Map.of("asset-a", uploadedAt),
+                List.of(new UploadedAsset("asset-a", "local-staging", "sink-asset-1", "batch-1", uploadedAt)),
+                List.of(),
+                LocalDate.of(2026, 12, 22),
+                List.of("batch-discarded"),
+                List.of("batch-1"));
+
+        store.save(state, false);
+        CuratorState reloaded = new JsonFileStateStore(stateFile, objectMapper).load();
+        assertEquals(state, reloaded);
+        assertEquals(List.of("batch-discarded"), reloaded.discardedBatchIds());
+        assertEquals(List.of("batch-1"), reloaded.reconciledBatchIds());
+
+        String v3 = "{\"schemaVersion\":3,\"lastSuccessfulRunDate\":\"2026-12-22\","
+                + "\"lastShownAt\":{\"asset-a\":\"2026-12-01T10:05:00Z\"},"
+                + "\"uploadedAssets\":[{\"immichAssetId\":\"asset-a\",\"sinkId\":\"local-staging\","
+                + "\"sinkAssetId\":\"sink-asset-1\",\"batchId\":\"batch-1\","
+                + "\"uploadedAt\":\"2026-12-01T10:05:00Z\"}],"
+                + "\"pendingUploads\":[]}";
+        Files.writeString(stateFile, v3);
+
+        CuratorState migrated = store.load();
+        assertEquals(LocalDate.of(2026, 12, 22), migrated.lastSuccessfulRunDate());
+        assertEquals(1, migrated.uploadedAssets().size());
+        assertTrue(migrated.discardedBatchIds().isEmpty());
+        assertTrue(migrated.reconciledBatchIds().isEmpty());
+
+        store.save(migrated, false);
+        String saved = Files.readString(stateFile);
+        assertTrue(saved.contains("\"schemaVersion\" : 4"));
+        assertTrue(saved.contains("\"discardedBatchIds\""));
+        assertTrue(saved.contains("\"reconciledBatchIds\""));
+        assertEquals(migrated, store.load());
+    }
+
+    @Test
+    void rejectsInvalidBatchLifecycleMarkers() throws IOException {
+        Path stateFile = tempDir.resolve("state.json");
+        JsonFileStateStore store = new JsonFileStateStore(stateFile, objectMapper);
+        String[] invalidV4 = {
+                "{\"schemaVersion\":4,\"lastSuccessfulRunDate\":null,\"lastShownAt\":{},"
+                        + "\"uploadedAssets\":[],\"pendingUploads\":[]}",
+                "{\"schemaVersion\":4,\"lastSuccessfulRunDate\":null,\"lastShownAt\":{},"
+                        + "\"uploadedAssets\":[],\"pendingUploads\":[],"
+                        + "\"discardedBatchIds\":{},"
+                        + "\"reconciledBatchIds\":[]}",
+                "{\"schemaVersion\":4,\"lastSuccessfulRunDate\":null,\"lastShownAt\":{},"
+                        + "\"uploadedAssets\":[],\"pendingUploads\":[],"
+                        + "\"discardedBatchIds\":[\"\"],"
+                        + "\"reconciledBatchIds\":[]}",
+                "{\"schemaVersion\":4,\"lastSuccessfulRunDate\":null,\"lastShownAt\":{},"
+                        + "\"uploadedAssets\":[],\"pendingUploads\":[],"
+                        + "\"discardedBatchIds\":[\"a\",\"a\"],"
+                        + "\"reconciledBatchIds\":[]}"
+        };
+        for (String invalidDocument : invalidV4) {
+            Files.writeString(stateFile, invalidDocument);
+            assertThrows(IllegalStateException.class, store::load, invalidDocument);
+        }
+    }
+
+    @Test
     void exclusiveLockIsNonBlockingAndReleasedOnClose() {
         JsonFileStateStore store = new JsonFileStateStore(tempDir.resolve("state.json"), objectMapper);
 

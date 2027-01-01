@@ -12,10 +12,34 @@ public record CuratorRunResult(
         int fetchedCandidates,
         int seasonalMatches,
         int deduplicatedCandidates,
-        int availableAfterCooldownCandidates) {
+        int availableAfterCooldownCandidates,
+        boolean skippedDueToOpenBatch,
+        String openBatchId) {
 
     public CuratorRunResult {
         selectedAssets = selectedAssets == null ? List.of() : List.copyOf(selectedAssets);
+    }
+
+    public CuratorRunResult(
+            List<ScoredAsset> selectedAssets,
+            FrameSyncResult syncResult,
+            boolean dryRun,
+            boolean alreadyRanToday,
+            int fetchedCandidates,
+            int seasonalMatches,
+            int deduplicatedCandidates,
+            int availableAfterCooldownCandidates) {
+        this(
+                selectedAssets,
+                syncResult,
+                dryRun,
+                alreadyRanToday,
+                fetchedCandidates,
+                seasonalMatches,
+                deduplicatedCandidates,
+                availableAfterCooldownCandidates,
+                false,
+                null);
     }
 
     public CuratorRunResult(
