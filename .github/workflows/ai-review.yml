@@ -1,38 +1,96 @@
 name: AI Code Review
 
 on:
+  # Opt-in only: comment "/ai-review" on a pull request (OWNER/MEMBER/COLLABORATOR).
+  issue_comment:
+    types:
+      - created
+  # Opt-in only: add the "ai-review" label to a pull request.
   pull_request_target:
     types:
-      - opened
-      - synchronize
-      - reopened
-      - ready_for_review
+      - labeled
+  # Opt-in only: run manually from the Actions tab with a pull request number.
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to review
+        required: true
+        type: string
+      note:
+        description: Optional note for the workflow log (not sent to the model)
+        required: false
+        type: string
 
 permissions:
   contents: read
   pull-requests: write
+  # The review script posts/updates a single comment through the issues comments API.
+  issues: write
 
 concurrency:
-  group: ai-review-${{ github.event.pull_request.number }}
+  group: ai-review-${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number }}
   cancel-in-progress: true
 
 jobs:
   review:
-    # Only review branches from this repository; skip drafts, forks and Dependabot pull requests.
     if: >-
-      github.event.pull_request.draft == false &&
-      github.event.pull_request.user.login != 'dependabot[bot]' &&
-      github.actor != 'dependabot[bot]' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request != null &&
+        startsWith(github.event.comment.body, '/ai-review') &&
+        (
+          github.event.comment.author_association == 'OWNER' ||
+          github.event.comment.author_association == 'MEMBER' ||
+          github.event.comment.author_association == 'COLLABORATOR'
+        )
+      ) || (
+        github.event_name == 'pull_request_target' &&
+        github.event.label.name == 'ai-review' &&
+        github.event.pull_request.draft == false &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.user.login != 'dependabot[bot]' &&
+        github.actor != 'dependabot[bot]'
+      ) || (
+        github.event_name == 'workflow_dispatch'
+      )
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 60
     steps:
-      # pull_request_target runs in the context of the base branch. Checking out the
-      # base commit ensures that no code from the pull request itself is executed.
+      - name: Resolve pull request number
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
+          INPUT_PR_NUMBER: ${{ github.event.inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            issue_comment)
+              pr_number="$ISSUE_NUMBER"
+              ;;
+            pull_request_target)
+              pr_number="$PULL_REQUEST_NUMBER"
+              ;;
+            workflow_dispatch)
+              pr_number="$INPUT_PR_NUMBER"
+              ;;
+            *)
+              echo "::error::Unsupported event: $EVENT_NAME" >&2
+              exit 1
+              ;;
+          esac
+          if ! [[ "$pr_number" =~ ^[0-9]+$ ]]; then
+            echo "::error::Could not resolve a valid pull request number (got '$pr_number')." >&2
+            exit 1
+          fi
+          echo "PR_NUMBER=$pr_number" >> "$GITHUB_ENV"
+
+      # Always check out the review script from the base or default branch, never
+      # from the pull request head, so no pull request code is executed.
       - name: Check out review script from base branch
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.base.sha || github.event.repository.default_branch }}
           sparse-checkout: .github/scripts
           persist-credentials: false
 
@@ -41,7 +99,9 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL || 'anthropic/claude-haiku-5.5' }}
           OPENROUTER_MAX_TOKENS: ${{ vars.OPENROUTER_MAX_TOKENS || '8000' }}
+          MAX_DIFF_CHARS: ${{ vars.MAX_DIFF_CHARS || '80000' }}
+          MAX_REVIEW_CHUNKS: ${{ vars.MAX_REVIEW_CHUNKS || '15' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # PR_NUMBER is written to GITHUB_ENV by the previous step.
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
         run: python3 .github/scripts/ai_review.py

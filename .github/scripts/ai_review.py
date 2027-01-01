@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Automated pull request review using the OpenRouter chat completions API.
+"""Automated, manually triggered pull request review using the OpenRouter API.
 
 The script fetches pull request metadata and the diff through the GitHub REST
-API, asks an OpenRouter model for a structured review and publishes (or updates)
-a single comment on the pull request. It only uses the Python standard library.
+API, filters out binary/generated files, splits the filtered diff into chunks
+that respect file boundaries and asks an OpenRouter model for a structured
+review of each chunk. It then publishes (or updates) a single marked comment on
+the pull request. It only uses the Python standard library.
+
+The filtered diff is never silently truncated: every chunk up to
+MAX_REVIEW_CHUNKS is reviewed, and if the diff requires more chunks than the
+cap the published review is explicitly marked as partial.
 
 Required environment variables:
-    GITHUB_TOKEN         Token with pull-requests: write permission (provided by Actions)
+    GITHUB_TOKEN         Token with pull-requests: write and issues: write
     GITHUB_REPOSITORY    owner/repo (provided by Actions)
     PR_NUMBER            Pull request number (provided by the workflow)
     OPENROUTER_API_KEY   OpenRouter API key (GitHub Actions secret)
@@ -14,10 +20,15 @@ Required environment variables:
 Optional environment variables:
     OPENROUTER_MODEL     Model ID (default: anthropic/claude-haiku-5.5)
     OPENROUTER_MAX_TOKENS
-                         Maximum completion tokens, including reasoning tokens
-                         for reasoning models (default: 8000)
-    PR_HEAD_SHA          Head commit SHA, shown in the comment
-    MAX_DIFF_CHARS       Maximum diff characters sent to the model (default: 60000)
+                         Maximum completion tokens per chunk, including
+                         reasoning tokens for reasoning models (default: 8000)
+    PR_HEAD_SHA          Head commit SHA, shown in the comment; falls back to
+                         the pull request API head SHA when absent or blank
+    MAX_DIFF_CHARS       Maximum diff characters per review chunk
+                         (default: 80000)
+    MAX_REVIEW_CHUNKS    Maximum number of chunks reviewed in one run
+                         (default: 15, about 1.2M characters at the default
+                         chunk size); beyond this the review is marked partial
     GITHUB_API_URL       GitHub REST base URL (default: https://api.github.com)
     OPENROUTER_API_URL   OpenRouter chat completions URL
 """
@@ -33,7 +44,8 @@ import urllib.request
 
 COMMENT_MARKER = "<!-- ai-code-review -->"
 DEFAULT_MODEL = "anthropic/claude-haiku-5.5"
-DEFAULT_MAX_DIFF_CHARS = 60_000
+DEFAULT_MAX_DIFF_CHARS = 80_000
+DEFAULT_MAX_REVIEW_CHUNKS = 15
 DEFAULT_MAX_TOKENS = 8_000
 GITHUB_API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
 OPENROUTER_API = os.environ.get(
@@ -48,6 +60,9 @@ SKIPPED_FILE_PATTERNS = (
     re.compile(r"\.min\.(js|css)$"),
     re.compile(r"\.(png|jpe?g|gif|webp|ico|pdf|zip|jar)$"),
 )
+
+DIFF_SECTION_RE = re.compile(r"(?m)^(?=diff --git )")
+DIFF_GIT_HEADER_RE = re.compile(r"^diff --git a/(\S+) b/(\S+)$", re.MULTILINE)
 
 SYSTEM_PROMPT = """\
 You are a senior Java and Quarkus code reviewer. Review the pull request diff \
@@ -84,6 +99,28 @@ def require_env(name: str) -> str:
     if not value:
         raise RuntimeError(f"Missing required environment variable: {name}")
     return value
+
+
+def parse_positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a positive integer, got {raw!r}") from exc
+    if value <= 0:
+        raise RuntimeError(f"{name} must be positive, got {value}")
+    return value
+
+
+def resolve_head_sha(env_value: str | None, pull: dict) -> str:
+    """Uses PR_HEAD_SHA when set, otherwise falls back to the PR API head SHA."""
+    env_sha = (env_value or "").strip()
+    if env_sha:
+        return env_sha
+    head = pull.get("head") or {}
+    return (head.get("sha") or "").strip()
 
 
 def write_summary(text: str) -> None:
@@ -127,15 +164,17 @@ def github_json(method: str, url: str, token: str, body=None):
     return json.loads(raw) if raw else None
 
 
+def split_diff_sections(diff: str) -> list[str]:
+    """Splits a unified diff at file boundaries, preserving all characters."""
+    if not diff.strip():
+        return []
+    return [section for section in DIFF_SECTION_RE.split(diff) if section.strip()]
+
+
 def filter_diff(diff: str) -> str:
     """Removes binary and generated file sections from a unified diff."""
-    if not diff.strip():
-        return ""
-    sections = re.split(r"(?m)^(?=diff --git )", diff)
     kept = []
-    for section in sections:
-        if not section.strip():
-            continue
+    for section in split_diff_sections(diff):
         match = re.match(r"diff --git a/(\S+) b/(\S+)", section)
         if match and any(pattern.search(match.group(2)) for pattern in SKIPPED_FILE_PATTERNS):
             continue
@@ -145,17 +184,87 @@ def filter_diff(diff: str) -> str:
     return "".join(kept)
 
 
-def truncate(text: str, limit: int) -> str:
-    if len(text) <= limit:
-        return text
-    return (
-        text[:limit]
-        + f"\n\n[Diff truncated after {limit} characters; review the remaining changes locally if needed.]\n"
-    )
+def split_section(section: str, limit: int) -> list[str]:
+    """Splits one diff section into pieces no longer than limit characters.
+
+    Splits at line boundaries where possible; a single line longer than limit
+    is hard-split so the concatenated pieces always equal the input section.
+    """
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+    if len(section) <= limit:
+        return [section]
+    parts: list[str] = []
+    current = ""
+    for line in section.splitlines(keepends=True):
+        while len(line) > limit:
+            if current:
+                parts.append(current)
+                current = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        if current and len(current) + len(line) > limit:
+            parts.append(current)
+            current = line
+        else:
+            current += line
+    if current:
+        parts.append(current)
+    return parts
 
 
-def review_with_openrouter(api_key: str, model: str, pull: dict, diff: str, max_tokens: int) -> str:
+def chunk_diff(filtered_diff: str, max_chars: int) -> list[str]:
+    """Packs filtered diff file sections into chunks of at most max_chars.
+
+    Chunk contents always concatenate back to filtered_diff with no truncation.
+    """
+    if max_chars <= 0:
+        raise ValueError("max_chars must be positive")
+    chunks: list[str] = []
+    current = ""
+    for section in split_diff_sections(filtered_diff):
+        for part in split_section(section, max_chars):
+            if current and len(current) + len(part) > max_chars:
+                chunks.append(current)
+                current = part
+            else:
+                current += part
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def files_in_chunk(chunk: str) -> list[str]:
+    files: list[str] = []
+    for match in DIFF_GIT_HEADER_RE.finditer(chunk):
+        path = match.group(2)
+        if path not in files:
+            files.append(path)
+    return files
+
+
+def review_with_openrouter(
+    api_key: str,
+    model: str,
+    pull: dict,
+    diff: str,
+    max_tokens: int,
+    *,
+    chunk_index: int | None = None,
+    chunk_count: int | None = None,
+    chunk_files: list[str] | None = None,
+) -> str:
     description = pull.get("body") or "(no description provided)"
+    chunk_context = ""
+    if chunk_count and chunk_count > 1:
+        chunk_context = (
+            f"This is chunk {chunk_index} of {chunk_count} of the pull request diff. "
+            "Review only the changes in this chunk; per-chunk reviews will be combined "
+            "into one pull request comment.\n"
+        )
+        if chunk_files:
+            chunk_context += "Files in this chunk: " + ", ".join(chunk_files) + "\n"
+        chunk_context += f"Chunk size: {len(diff)} characters.\n\n"
     user_prompt = (
         f"Pull request: {pull['title']} (#{pull['number']})\n"
         f"Author: {pull['user']['login']}\n"
@@ -163,6 +272,7 @@ def review_with_openrouter(api_key: str, model: str, pull: dict, diff: str, max_
         f"Changed files: {pull.get('changed_files', '?')} "
         f"(+{pull.get('additions', '?')} / -{pull.get('deletions', '?')})\n\n"
         f"Pull request description:\n{description}\n\n"
+        f"{chunk_context}"
         f"Diff:\n```diff\n{diff}\n```\n"
     )
     payload = {
@@ -215,12 +325,14 @@ def review_with_openrouter(api_key: str, model: str, pull: dict, diff: str, max_
     return content
 
 
-def build_comment(model: str, review: str, head_sha: str) -> str:
+def build_comment(model: str, review: str, head_sha: str, *, notice: str = "") -> str:
     commit = f"`{head_sha[:12]}`" if head_sha else "latest commit"
+    notice_block = f"{notice}\n\n" if notice else ""
     return (
         f"{COMMENT_MARKER}\n"
         f"## 🤖 AI Code Review\n\n"
         f"**Model:** `{model}` · **Commit:** {commit}\n\n"
+        f"{notice_block}"
         f"{review}\n\n"
         f"---\n"
         f"<sub>Automated review generated via OpenRouter. "
@@ -228,12 +340,25 @@ def build_comment(model: str, review: str, head_sha: str) -> str:
     )
 
 
+def build_multi_chunk_review(
+    chunks: list[str], reviews: list[str], total_chunks: int
+) -> str:
+    parts = []
+    for index, (chunk, review) in enumerate(zip(chunks, reviews), start=1):
+        heading = f"### Chunk {index}/{total_chunks} · {len(chunk)} chars"
+        files = files_in_chunk(chunk)
+        if files:
+            heading += "\n\n**Files:** " + ", ".join(f"`{path}`" for path in files)
+        parts.append(f"{heading}\n\n{review}")
+    return "\n\n---\n\n".join(parts)
+
+
 def main() -> int:
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if not api_key:
         message = (
             "AI review skipped: the `OPENROUTER_API_KEY` repository secret is not configured. "
-            "Add it under Settings -> Secrets and variables -> Actions to enable automated reviews."
+            "Add it under Settings -> Secrets and variables -> Actions to enable reviews."
         )
         print(message)
         write_summary(f"### AI Code Review skipped\n\n{message}\n")
@@ -242,21 +367,18 @@ def main() -> int:
     token = require_env("GITHUB_TOKEN")
     repository = require_env("GITHUB_REPOSITORY")
     pr_number = require_env("PR_NUMBER")
+    if not re.fullmatch(r"[0-9]+", pr_number):
+        raise RuntimeError(f"PR_NUMBER must be a positive integer, got {pr_number!r}")
     model = os.environ.get("OPENROUTER_MODEL", "").strip() or DEFAULT_MODEL
-    max_diff_chars = int(os.environ.get("MAX_DIFF_CHARS", str(DEFAULT_MAX_DIFF_CHARS)))
-    max_tokens_raw = os.environ.get("OPENROUTER_MAX_TOKENS", str(DEFAULT_MAX_TOKENS)).strip()
-    try:
-        max_tokens = int(max_tokens_raw)
-    except ValueError as exc:
-        raise RuntimeError(
-            f"OPENROUTER_MAX_TOKENS must be a positive integer, got {max_tokens_raw!r}"
-        ) from exc
-    if max_tokens <= 0:
-        raise RuntimeError(f"OPENROUTER_MAX_TOKENS must be positive, got {max_tokens}")
-    head_sha = os.environ.get("PR_HEAD_SHA", "").strip()
+    max_diff_chars = parse_positive_int_env("MAX_DIFF_CHARS", DEFAULT_MAX_DIFF_CHARS)
+    max_review_chunks = parse_positive_int_env("MAX_REVIEW_CHUNKS", DEFAULT_MAX_REVIEW_CHUNKS)
+    max_tokens = parse_positive_int_env("OPENROUTER_MAX_TOKENS", DEFAULT_MAX_TOKENS)
 
     pull_url = f"{GITHUB_API}/repos/{repository}/pulls/{pr_number}"
     pull = github_json("GET", pull_url, token)
+    if not isinstance(pull, dict):
+        raise RuntimeError(f"GitHub API returned no pull request for #{pr_number}")
+    head_sha = resolve_head_sha(os.environ.get("PR_HEAD_SHA"), pull)
     diff = github_request("GET", pull_url, token, accept="application/vnd.github.v3.diff")
     filtered_diff = filter_diff(diff)
     if not filtered_diff.strip():
@@ -265,11 +387,67 @@ def main() -> int:
         write_summary(f"### AI Code Review skipped\n\n{message}\n")
         return 0
 
-    diff_for_model = truncate(filtered_diff, max_diff_chars)
-    print(f"Requesting review from OpenRouter model {model} ({len(diff_for_model)} diff chars)")
+    all_chunks = chunk_diff(filtered_diff, max_diff_chars)
+    total_chunks = len(all_chunks)
+    reviewed_chunks = all_chunks[:max_review_chunks]
+    partial = total_chunks > len(reviewed_chunks)
+    reviewed_chars = sum(len(chunk) for chunk in reviewed_chunks)
+    total_chars = sum(len(chunk) for chunk in all_chunks)
+    print(
+        f"Requesting review from OpenRouter model {model}: "
+        f"{len(reviewed_chunks)}/{total_chunks} chunk(s), {reviewed_chars}/{total_chars} diff chars"
+    )
+    if partial:
+        print(
+            f"Warning: diff requires {total_chunks} chunks but MAX_REVIEW_CHUNKS={max_review_chunks}; "
+            f"the review will be marked partial."
+        )
 
-    review = review_with_openrouter(api_key, model, pull, diff_for_model, max_tokens)
-    comment_body = build_comment(model, review, head_sha)
+    reviews: list[str] = []
+    for index, chunk in enumerate(reviewed_chunks, start=1):
+        files = files_in_chunk(chunk)
+        print(
+            f"Reviewing chunk {index}/{total_chunks} ({len(chunk)} chars"
+            + (f", {len(files)} file(s))" if files else ")")
+        )
+        try:
+            review = review_with_openrouter(
+                api_key,
+                model,
+                pull,
+                chunk,
+                max_tokens,
+                chunk_index=index,
+                chunk_count=total_chunks,
+                chunk_files=files,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"Review failed for chunk {index}/{total_chunks}: {exc}") from exc
+        reviews.append(review)
+
+    if total_chunks == 1:
+        notice = ""
+        combined_review = reviews[0]
+    else:
+        combined_review = build_multi_chunk_review(reviewed_chunks, reviews, total_chunks)
+        if partial:
+            omitted_chunks = total_chunks - len(reviewed_chunks)
+            omitted_chars = total_chars - reviewed_chars
+            notice = (
+                "> ⚠️ **Partial review:** the filtered diff requires "
+                f"{total_chunks} chunks at `MAX_DIFF_CHARS={max_diff_chars}`, but "
+                f"`MAX_REVIEW_CHUNKS={max_review_chunks}` limits this run to the first "
+                f"{len(reviewed_chunks)}. Reviewed {reviewed_chars} of {total_chars} diff "
+                f"characters; {omitted_chunks} chunk(s) ({omitted_chars} characters) "
+                "were not reviewed."
+            )
+        else:
+            notice = (
+                f"**Coverage:** reviewed the full filtered diff in {total_chunks} chunks "
+                f"({total_chars} characters)."
+            )
+
+    comment_body = build_comment(model, combined_review, head_sha, notice=notice)
 
     comments_url = f"{GITHUB_API}/repos/{repository}/issues/{pr_number}/comments"
     comments = github_json("GET", f"{comments_url}?per_page=100", token) or []

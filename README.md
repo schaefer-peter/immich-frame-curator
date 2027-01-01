@@ -32,7 +32,7 @@ spike runbook.
 | `scripts/test-run-curation.sh` | Automated wrapper tests with fake curator/sidecar commands |
 | `scripts/verify-e2e.sh` | Fixture-based sidecar dry-run/manual-export end-to-end verification |
 | `docker-compose.yml` | One-shot `curator` and `sidecar` services with shared volumes |
-| `.github/workflows/` | CI tests/image checks and GHCR publishing workflows |
+| `.github/workflows/` | CI tests/image checks, GHCR publishing, and opt-in AI review workflows |
 
 ## Build and test
 
@@ -80,6 +80,32 @@ its observed behavior and deviations are recorded in
 tests and this script remain fixture/fake-only and make no live Aura calls. The spike
 did not observe 401/475/429 error response shapes (T8), so those paths remain based
 on conservative community observations.
+
+## AI code review
+
+Local dedicated-model review is the primary review gate. GitHub AI review is
+opt-in only and never runs automatically on pull request events. Start it for a
+pull request by one of:
+
+- Commenting `/ai-review` on the pull request (only `OWNER`, `MEMBER`, or
+  `COLLABORATOR` comments trigger it).
+- Adding the `ai-review` label to a non-draft pull request whose head branch is
+  in this repository (Dependabot pull requests are skipped).
+- Running the `AI Code Review` workflow manually from the Actions tab with the
+  required `pr_number` input.
+
+The workflow checks out `.github/scripts` from the base/default branch only, so
+no pull request code is executed, and it updates one marked PR comment rather
+than posting a new comment on every run. Binary and generated files are filtered
+out. The remaining diff is split into file-boundary chunks of at most
+`MAX_DIFF_CHARS` (default `80000`) and every chunk up to `MAX_REVIEW_CHUNKS`
+(default `15`, about 1.2M characters) is reviewed without silent truncation. If
+a diff exceeds that cap, the comment is explicitly marked as a partial review
+and states how many chunks/characters were not reviewed. Required secret:
+`OPENROUTER_API_KEY`; optional repository variables: `OPENROUTER_MODEL` (default
+`anthropic/claude-haiku-5.5`), `OPENROUTER_MAX_TOKENS` (default `8000`),
+`MAX_DIFF_CHARS`, and `MAX_REVIEW_CHUNKS`. The CI `scripts` job runs the review
+script unit tests: `python3 -m unittest discover -s .github/scripts -p 'test_*.py'`.
 
 ## Container images
 
