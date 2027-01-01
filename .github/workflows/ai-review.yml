@@ -1,7 +1,9 @@
 name: AI Code Review
 
 on:
-  # Opt-in only: comment "/ai-review" on a pull request (OWNER/MEMBER/COLLABORATOR).
+  # Opt-in only: comment "/ai-review" (or "/ai-review <arguments>") on a pull
+  # request (OWNER/MEMBER/COLLABORATOR). Similar commands like "/ai-reviewer"
+  # are ignored.
   issue_comment:
     types:
       - created
@@ -23,13 +25,9 @@ on:
 
 permissions:
   contents: read
+  # pull-requests: write covers reading PR metadata/diff and posting or updating
+  # the single review comment on the pull request.
   pull-requests: write
-  # The review script posts/updates a single comment through the issues comments API.
-  issues: write
-
-concurrency:
-  group: ai-review-${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number }}
-  cancel-in-progress: true
 
 jobs:
   review:
@@ -37,7 +35,10 @@ jobs:
       (
         github.event_name == 'issue_comment' &&
         github.event.issue.pull_request != null &&
-        startsWith(github.event.comment.body, '/ai-review') &&
+        (
+          github.event.comment.body == '/ai-review' ||
+          startsWith(github.event.comment.body, '/ai-review ')
+        ) &&
         (
           github.event.comment.author_association == 'OWNER' ||
           github.event.comment.author_association == 'MEMBER' ||
@@ -53,6 +54,11 @@ jobs:
       ) || (
         github.event_name == 'workflow_dispatch'
       )
+    # Job-level concurrency only applies after `if` passes, so unrelated comments
+    # or labels never join this group and cannot cancel an active review.
+    concurrency:
+      group: ai-review-${{ github.event.pull_request.number || github.event.issue.number || github.event.inputs.pr_number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -104,4 +110,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # PR_NUMBER is written to GITHUB_ENV by the previous step.
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_COMMENT_BODY: ${{ github.event.comment.body || '' }}
         run: python3 .github/scripts/ai_review.py
