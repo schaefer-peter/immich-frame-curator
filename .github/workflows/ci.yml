@@ -116,7 +116,13 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
 
       - name: Check shell scripts
-        run: bash -n scripts/run-curation.sh scripts/test-run-curation.sh scripts/verify-e2e.sh scripts/resolve-source-revision.sh scripts/test-resolve-source-revision.sh
+        run: bash -n scripts/run-curation.sh scripts/test-run-curation.sh scripts/test-config-parity.sh scripts/verify-e2e.sh scripts/resolve-source-revision.sh scripts/test-resolve-source-revision.sh
+
+      - name: Check config default parity
+        run: python3 scripts/check-config-parity.py
+
+      - name: Run config parity tests
+        run: bash scripts/test-config-parity.sh
 
       - name: Run cron wrapper tests
         run: bash scripts/test-run-curation.sh

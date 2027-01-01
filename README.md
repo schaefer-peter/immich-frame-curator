@@ -30,6 +30,8 @@ spike runbook.
 | `aura-sync-sidecar/` | Validates manifests, prepares JPEGs, uploads via `UploadPort`, writes per-batch results, cleans up tracked assets |
 | `scripts/run-curation.sh` | NAS one-shot orchestration wrapper |
 | `scripts/test-run-curation.sh` | Automated wrapper tests with fake curator/sidecar commands |
+| `scripts/check-config-parity.py` | Repo-wide config-default parity checker |
+| `scripts/test-config-parity.sh` | Config parity checker tests including drift/negative cases |
 | `scripts/verify-e2e.sh` | Fixture-based sidecar dry-run/manual-export end-to-end verification |
 | `docker-compose.yml` | One-shot `curator` and `sidecar` services with shared volumes |
 | `.github/workflows/` | CI tests/image checks, GHCR publishing, and opt-in AI review workflows |
@@ -56,6 +58,10 @@ java -jar curator/build/quarkus-app/quarkus-run.jar --dry-run
 
 # Wrapper tests (no Docker, Immich or Aura needed)
 bash scripts/test-run-curation.sh
+
+# Config-default parity check and its negative tests
+python3 scripts/check-config-parity.py
+bash scripts/test-config-parity.sh
 
 # Fixture-based sidecar end-to-end verification (no live Immich/Aura)
 bash scripts/verify-e2e.sh
@@ -395,9 +401,12 @@ The wrapper tests (`bash scripts/test-run-curation.sh`) cover missing manifests,
 open-batch retry followed by curator exit `3`, new-batch post-sidecar execution,
 same-day/no-new-batch skips, partial/fatal sidecar handling, curator errors, flag
 forwarding including skipping a failing pre-run sidecar with `--discard-open-batch`,
-custom `.env` host-dir handling without overriding Compose values, and
-assert that Compose requires an explicit adapter and mounts staging read-only for the
-sidecar. `scripts/verify-e2e.sh` runs in CI against the built sidecar jar with synthetic
+custom `.env` host-dir handling without overriding Compose values, and that the wrapper
+does not select or fall back upload adapters. `scripts/check-config-parity.py` (with
+negative tests in `scripts/test-config-parity.sh`) runs in CI and checks defaults across
+`application.properties`, Java configuration defaults and `SidecarRunSettings`,
+`docker-compose.yml` env and volume defaults, README, and `.env.example`;
+`scripts/verify-e2e.sh` runs in CI against the built sidecar jar with synthetic
 fixtures only, and `scripts/test-resolve-source-revision.sh` covers the publish
 workflow revision/latest gating rules.
 
