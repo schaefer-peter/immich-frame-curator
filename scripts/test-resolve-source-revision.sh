@@ -3,6 +3,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 RESOLVE="$SCRIPT_DIR/resolve-source-revision.sh"
 TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/resolve-source-revision-test.XXXXXX")"
 trap 'rm -rf "$TEST_ROOT"' EXIT
@@ -30,6 +31,37 @@ finish_case() {
     FAIL=$((FAIL + 1))
     printf 'FAIL: %s\n' "$CURRENT_NAME" >&2
   fi
+}
+
+expect_file_contains() {
+  local file="$1" needle="$2"
+  local content
+  content="$(<"$file")"
+  if [[ "$content" != *"$needle"* ]]; then
+    printf 'FAIL: %s: %s missing expected text [%s]\n' "$CURRENT_NAME" "$file" "$needle" >&2
+    CASE_OK=0
+  fi
+}
+
+expect_file_not_contains() {
+  local file="$1" needle="$2"
+  local content
+  content="$(<"$file")"
+  if [[ "$content" == *"$needle"* ]]; then
+    printf 'FAIL: %s: %s contains forbidden text [%s]\n' "$CURRENT_NAME" "$file" "$needle" >&2
+    CASE_OK=0
+  fi
+}
+
+check_publish_workflow_contract() {
+  local file="$1" image="$2"
+  expect_file_contains "$file" "images: $image"
+  expect_file_contains "$file" $'on:\n  push:\n    tags:\n      - \'v*\'\n  workflow_run:'
+  expect_file_contains "$file" $'      (github.event_name == \'push\' &&\n       startsWith(github.ref, \'refs/tags/v\')) ||'
+  expect_file_contains "$file" $'          PUSH_REF: ${{ github.ref }}\n          PUSH_SHA: ${{ github.sha }}'
+  expect_file_contains "$file" $'            type=raw,value=${{ steps.source.outputs.release_tag }},enable=${{ steps.source.outputs.release_tag != \'\' }}'
+  expect_file_contains "$file" $'            type=raw,value=latest,enable=${{ steps.source.outputs.tag_latest == \'true\' }}'
+  expect_file_not_contains "$file" 'pull_request'
 }
 
 # Case 1: workflow_run on main at current head -> latest allowed.
@@ -211,6 +243,32 @@ else
   PASS=$((PASS + 1))
   printf 'PASS: %s\n' "$CURRENT_NAME"
 fi
+
+# Case 11: curator workflow wires v* tags and release_tag through the resolver contract.
+CURRENT_NAME="publish-curator workflow wires v* tag releases"
+CASE_OK=1
+check_publish_workflow_contract \
+  "$REPO_ROOT/.github/workflows/publish-curator.yml" \
+  "ghcr.io/schaefer-peter/immich-frame-curator"
+finish_case
+
+# Case 12: sidecar workflow wires v* tags and release_tag through the resolver contract.
+CURRENT_NAME="publish-sidecar workflow wires v* tag releases"
+CASE_OK=1
+check_publish_workflow_contract \
+  "$REPO_ROOT/.github/workflows/publish-sidecar.yml" \
+  "ghcr.io/schaefer-peter/aura-sync-sidecar"
+finish_case
+
+# Case 13: resolver tag prefix and README release procedure stay aligned with workflows.
+CURRENT_NAME="resolver and README match workflow v* release contract"
+CASE_OK=1
+expect_file_contains "$RESOLVE" 'refs/tags/v*)'
+expect_file_contains "$REPO_ROOT/README.md" '### Cutting a tag-based image release'
+expect_file_contains "$REPO_ROOT/README.md" 'Tags matching `v*`'
+expect_file_contains "$REPO_ROOT/README.md" 'git tag v1.2.3'
+expect_file_contains "$REPO_ROOT/README.md" 'git push origin v1.2.3'
+finish_case
 
 printf '\nSource revision resolver tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 if [[ "$FAIL" -ne 0 ]]; then
