@@ -2,7 +2,9 @@ package dev.schaefer.immich.sidecar;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.schaefer.immich.manifest.ManifestReader;
@@ -44,8 +46,28 @@ class SidecarQuarkusWiringTest {
         assertEquals(Path.of("/state"), config.stateDir());
         assertEquals(Path.of("/export"), config.exportDir());
         assertTrue(config.adapter().map(String::isBlank).orElse(true));
+        assertEquals("https://api.pushd.com/v5", config.aura().apiBaseUrl());
+        assertEquals("us-east-1", config.aura().cognitoRegion());
+        assertEquals(
+                "us-east-1:b92826c0-8274-43db-abff-136977c13598",
+                config.aura().cognitoIdentityPoolId());
+        assertEquals("images.senseapp.co", config.aura().s3Bucket());
+        assertFalse(config.aura().login().enabled());
+        assertTrue(config.aura().frameId().map(String::isBlank).orElse(true));
+        assertTrue(config.aura().frameAllowlist().map(String::isBlank).orElse(true));
+        assertTrue(config.aura().userId().map(String::isBlank).orElse(true));
+        assertTrue(config.aura().authToken().map(String::isBlank).orElse(true));
+        assertTrue(config.aura().tokenCacheFile().map(String::isBlank).orElse(true));
+        assertTrue(config.aura().login().email().map(String::isBlank).orElse(true));
+        assertTrue(config.aura().login().password().map(String::isBlank).orElse(true));
         assertInstanceOf(
                 ManualExportUploadAdapter.class,
                 uploadPortFactory.create(Optional.of("manual-export")));
+
+        IllegalArgumentException auraFailure = assertThrows(
+                IllegalArgumentException.class,
+                () -> uploadPortFactory.create(Optional.of("aura-api")));
+        assertTrue(auraFailure.getMessage().contains("AURA_FRAME_ID"), auraFailure.getMessage());
+        assertTrue(auraFailure.getMessage().contains("no fallback"), auraFailure.getMessage());
     }
 }

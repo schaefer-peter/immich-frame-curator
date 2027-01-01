@@ -5,9 +5,11 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import dev.schaefer.immich.sidecar.adapters.upload.AuraApiUploadAdapter;
 import dev.schaefer.immich.sidecar.adapters.upload.DryRunUploadAdapter;
 import dev.schaefer.immich.sidecar.adapters.upload.ManualExportUploadAdapter;
 import dev.schaefer.immich.sidecar.adapters.upload.UploadPortFactory;
+import dev.schaefer.immich.sidecar.config.SidecarConfig;
 import dev.schaefer.immich.sidecar.ports.UploadPort;
 import java.nio.file.Path;
 import java.util.List;
@@ -55,12 +57,36 @@ class UploadPortFactoryTest {
     }
 
     @Test
-    void unimplementedAuraApiAdapterFailsClearlyWithoutFallback() {
+    void auraApiSelectionReturnsAuraApiAdapterWhenConfigured() {
+        SidecarConfig config = TestSidecarConfigs.validAura(
+                tempDir.resolve("state"), tempDir.resolve("export"), "frame-1", "frame-1,frame-2");
+
+        UploadPort port = new UploadPortFactory(config).create(Optional.of("aura-api"));
+
+        assertInstanceOf(AuraApiUploadAdapter.class, port);
+        assertEquals("aura-api", port.adapterName());
+    }
+
+    @Test
+    void auraApiWithoutConfigurationFailsClearlyWithoutFallback() {
         IllegalArgumentException failure = assertThrows(
                 IllegalArgumentException.class, () -> factory.create(Optional.of("aura-api")));
 
         assertTrue(failure.getMessage().contains("aura-api"), failure.getMessage());
-        assertTrue(failure.getMessage().contains("not implemented"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("configuration"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("no fallback"), failure.getMessage());
+    }
+
+    @Test
+    void auraApiWithUnsafeFrameConfigurationFailsClearlyWithoutFallback() {
+        SidecarConfig config = TestSidecarConfigs.validAura(
+                tempDir.resolve("state"), tempDir.resolve("export"), "frame-1", "other-frame");
+
+        IllegalArgumentException failure = assertThrows(
+                IllegalArgumentException.class,
+                () -> new UploadPortFactory(config).create(Optional.of("aura-api")));
+
+        assertTrue(failure.getMessage().contains("allowlist"), failure.getMessage());
         assertTrue(failure.getMessage().contains("no fallback"), failure.getMessage());
     }
 

@@ -461,11 +461,11 @@ class SidecarMainTest {
             writeFixture(stagingDir, "batch-1", List.of("asset-a"));
             TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of(adapter));
 
-            RunResult run = runMain(config, new UploadPortFactory());
+            RunResult run = runMain(config, new UploadPortFactory(config));
 
             assertEquals(1, run.exitCode(), run.err());
             assertTrue(run.err().contains(adapter), run.err());
-            assertTrue(run.err().contains("not implemented"), run.err());
+            assertTrue(run.err().contains("AURA_FRAME_ID"), run.err());
             assertFalse(Files.exists(stateDir.resolve("sidecar-state.json")));
             assertFalse(Files.exists(stateDir.resolve("results/batch-1.json")));
         }
@@ -613,6 +613,76 @@ class SidecarMainTest {
 
         TestConfig(Path stagingDir, Path stateDir, Optional<String> adapter) {
             this(stagingDir, stateDir, adapter, Path.of("/export"));
+        }
+
+        @Override
+        public SidecarConfig.Aura aura() {
+            return new SidecarConfig.Aura() {
+                @Override
+                public String apiBaseUrl() {
+                    return "https://api.pushd.com/v5";
+                }
+
+                @Override
+                public Optional<String> userId() {
+                    return Optional.empty();
+                }
+
+                @Override
+                public Optional<String> authToken() {
+                    return Optional.empty();
+                }
+
+                @Override
+                public Optional<String> frameId() {
+                    return Optional.empty();
+                }
+
+                @Override
+                public Optional<String> frameAllowlist() {
+                    return Optional.empty();
+                }
+
+                @Override
+                public Optional<String> tokenCacheFile() {
+                    return Optional.empty();
+                }
+
+                @Override
+                public String cognitoRegion() {
+                    return "us-east-1";
+                }
+
+                @Override
+                public String cognitoIdentityPoolId() {
+                    return "us-east-1:b92826c0-8274-43db-abff-136977c13598";
+                }
+
+                @Override
+                public String s3Bucket() {
+                    return "images.senseapp.co";
+                }
+
+                @Override
+                public SidecarConfig.Aura.Login login() {
+                    return new SidecarConfig.Aura.Login() {
+                        @Override
+                        public boolean enabled() {
+                            return false;
+                        }
+
+                        @Override
+                        public Optional<String> email() {
+                            return Optional.empty();
+                        }
+
+                        @Override
+                        public Optional<String> password() {
+                            return Optional.empty();
+                        }
+                    };
+                }
+            };
         }
     }
 }

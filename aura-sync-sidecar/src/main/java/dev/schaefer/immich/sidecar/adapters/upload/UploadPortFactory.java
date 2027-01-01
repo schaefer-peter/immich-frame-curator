@@ -1,5 +1,8 @@
 package dev.schaefer.immich.sidecar.adapters.upload;
 
+import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraApiConfig;
+import dev.schaefer.immich.sidecar.adapters.upload.aura.DefaultAuraS3Uploader;
+import dev.schaefer.immich.sidecar.adapters.upload.aura.JdkAuraHttpClient;
 import dev.schaefer.immich.sidecar.config.SidecarConfig;
 import dev.schaefer.immich.sidecar.ports.UploadPort;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -18,23 +21,28 @@ public class UploadPortFactory {
     private static final String ALLOWED = AURA_API + ", " + MANUAL_EXPORT + ", " + DRY_RUN;
 
     private final Path exportDir;
+    private final SidecarConfig config;
 
     /**
      * Convenience constructor for tests and non-CDI wiring that does not use manual export. The
-     * production export directory is injected from {@link SidecarConfig#exportDir()} (default
-     * {@code /export}).
+     * production configuration is injected from {@link SidecarConfig}.
      */
     public UploadPortFactory() {
-        this(Path.of("export"));
+        this(Path.of("export"), null);
     }
 
     public UploadPortFactory(Path exportDir) {
-        this.exportDir = Objects.requireNonNull(exportDir, "exportDir");
+        this(exportDir, null);
     }
 
     @Inject
     public UploadPortFactory(SidecarConfig config) {
-        this(Objects.requireNonNull(config, "config").exportDir());
+        this(Objects.requireNonNull(config, "config").exportDir(), config);
+    }
+
+    private UploadPortFactory(Path exportDir, SidecarConfig config) {
+        this.exportDir = Objects.requireNonNull(exportDir, "exportDir");
+        this.config = config;
     }
 
     public UploadPort create(Optional<String> configuredAdapter) {
@@ -47,15 +55,28 @@ public class UploadPortFactory {
         return switch (adapter) {
             case DRY_RUN -> new DryRunUploadAdapter();
             case MANUAL_EXPORT -> new ManualExportUploadAdapter(exportDir);
-            case AURA_API -> throw notImplemented(AURA_API);
+            case AURA_API -> createAuraApi();
             default -> throw new IllegalArgumentException(
                     "Unsupported upload adapter '" + adapter + "'; allowed values: " + ALLOWED);
         };
     }
 
-    private static IllegalArgumentException notImplemented(String adapter) {
-        return new IllegalArgumentException(
-                "Upload adapter '" + adapter + "' is not implemented in this build; "
-                        + "no fallback is performed. Configure SIDECAR_ADAPTER=manual-export or dry-run explicitly.");
+    private UploadPort createAuraApi() {
+        if (config == null) {
+            throw new IllegalArgumentException(
+                    "Upload adapter '" + AURA_API + "' requires Aura configuration (SidecarConfig); "
+                            + "no fallback is performed.");
+        }
+        AuraApiConfig auraConfig;
+        try {
+            auraConfig = AuraApiConfig.from(config);
+        } catch (IllegalArgumentException failure) {
+            throw new IllegalArgumentException(
+                    "Upload adapter '" + AURA_API + "' configuration error: " + failure.getMessage()
+                            + "; no fallback is performed.",
+                    failure);
+        }
+        return new AuraApiUploadAdapter(
+                auraConfig, new JdkAuraHttpClient(), new DefaultAuraS3Uploader());
     }
 }

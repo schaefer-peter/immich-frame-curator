@@ -18,4 +18,43 @@ public interface SidecarConfig {
     Path exportDir();
 
     Optional<String> adapter();
+
+    Aura aura();
+
+    interface Aura {
+
+        @WithDefault("https://api.pushd.com/v5")
+        String apiBaseUrl();
+
+        Optional<String> userId();
+
+        Optional<String> authToken();
+
+        Optional<String> frameId();
+
+        Optional<String> frameAllowlist();
+
+        Optional<String> tokenCacheFile();
+
+        @WithDefault("us-east-1")
+        String cognitoRegion();
+
+        @WithDefault("us-east-1:b92826c0-8274-43db-abff-136977c13598")
+        String cognitoIdentityPoolId();
+
+        @WithDefault("images.senseapp.co")
+        String s3Bucket();
+
+        Login login();
+
+        interface Login {
+
+            @WithDefault("false")
+            boolean enabled();
+
+            Optional<String> email();
+
+            Optional<String> password();
+        }
+    }
 }
