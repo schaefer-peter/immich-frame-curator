@@ -50,6 +50,65 @@ final class TestSidecarConfigs {
                 null);
     }
 
+    static SidecarConfig withRunSettings(
+            SidecarConfig delegate,
+            long delayBetweenAssetsMs,
+            int maxAttempts,
+            String retryBackoffMs,
+            double minSuccessRatio) {
+        return new SidecarConfig() {
+            @Override
+            public Path stagingDir() {
+                return delegate.stagingDir();
+            }
+
+            @Override
+            public Path stateDir() {
+                return delegate.stateDir();
+            }
+
+            @Override
+            public Path exportDir() {
+                return delegate.exportDir();
+            }
+
+            @Override
+            public Optional<String> adapter() {
+                return delegate.adapter();
+            }
+
+            @Override
+            public SidecarConfig.Upload upload() {
+                return new SidecarConfig.Upload() {
+                    @Override
+                    public long delayBetweenAssetsMs() {
+                        return delayBetweenAssetsMs;
+                    }
+
+                    @Override
+                    public int maxAttempts() {
+                        return maxAttempts;
+                    }
+
+                    @Override
+                    public String retryBackoffMs() {
+                        return retryBackoffMs;
+                    }
+                };
+            }
+
+            @Override
+            public SidecarConfig.Cleanup cleanup() {
+                return () -> minSuccessRatio;
+            }
+
+            @Override
+            public SidecarConfig.Aura aura() {
+                return delegate.aura();
+            }
+        };
+    }
+
     private record Config(
             Path stagingDir,
             Path stateDir,
@@ -73,6 +132,31 @@ final class TestSidecarConfigs {
         @Override
         public Optional<String> adapter() {
             return Optional.of("aura-api");
+        }
+
+        @Override
+        public SidecarConfig.Upload upload() {
+            return new SidecarConfig.Upload() {
+                @Override
+                public long delayBetweenAssetsMs() {
+                    return 2000;
+                }
+
+                @Override
+                public int maxAttempts() {
+                    return 3;
+                }
+
+                @Override
+                public String retryBackoffMs() {
+                    return "2000,4000,8000";
+                }
+            };
+        }
+
+        @Override
+        public SidecarConfig.Cleanup cleanup() {
+            return () -> 1.0;
         }
 
         @Override

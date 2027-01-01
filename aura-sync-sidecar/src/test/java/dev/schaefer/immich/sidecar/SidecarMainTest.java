@@ -19,6 +19,7 @@ import dev.schaefer.immich.manifest.ManifestWriter;
 import dev.schaefer.immich.sidecar.adapters.state.FileBatchResultStore;
 import dev.schaefer.immich.sidecar.adapters.state.JsonSidecarStateStore;
 import dev.schaefer.immich.sidecar.adapters.upload.UploadPortFactory;
+import dev.schaefer.immich.sidecar.application.SidecarRunSettings;
 import dev.schaefer.immich.sidecar.application.SidecarService;
 import dev.schaefer.immich.sidecar.config.SidecarConfig;
 import dev.schaefer.immich.sidecar.domain.PreparedImage;
@@ -543,7 +544,9 @@ class SidecarMainTest {
                 manifestReader,
                 stateStore,
                 resultStore,
-                Clock.fixed(NOW, ZoneOffset.UTC));
+                Clock.fixed(NOW, ZoneOffset.UTC),
+                new SidecarRunSettings(0, 3, List.of(0L, 0L, 0L), 1.0),
+                millis -> { });
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         ByteArrayOutputStream err = new ByteArrayOutputStream();
         SidecarMain main = new SidecarMain(
@@ -613,6 +616,31 @@ class SidecarMainTest {
 
         TestConfig(Path stagingDir, Path stateDir, Optional<String> adapter) {
             this(stagingDir, stateDir, adapter, Path.of("/export"));
+        }
+
+        @Override
+        public SidecarConfig.Upload upload() {
+            return new SidecarConfig.Upload() {
+                @Override
+                public long delayBetweenAssetsMs() {
+                    return 0;
+                }
+
+                @Override
+                public int maxAttempts() {
+                    return 3;
+                }
+
+                @Override
+                public String retryBackoffMs() {
+                    return "0,0,0";
+                }
+            };
+        }
+
+        @Override
+        public SidecarConfig.Cleanup cleanup() {
+            return () -> 1.0;
         }
 
         @Override

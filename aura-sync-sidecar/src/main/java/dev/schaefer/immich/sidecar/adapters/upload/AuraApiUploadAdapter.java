@@ -1,6 +1,7 @@
 package dev.schaefer.immich.sidecar.adapters.upload;
 
 import dev.schaefer.immich.manifest.ItemStatus;
+import dev.schaefer.immich.manifest.Manifest;
 import dev.schaefer.immich.manifest.ManifestItem;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraApiConfig;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraApiException;
@@ -31,6 +32,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -94,15 +96,81 @@ public final class AuraApiUploadAdapter implements UploadPort {
             UploadOutcome outcome = batchUpdate(session, request, image, capturedAt, key);
             return outcome;
         } catch (RuntimeException failure) {
-            return UploadOutcome.failed(sanitize(errorMessage(failure)));
+            String message = sanitize(errorMessage(failure));
+            if (failure instanceof AuraApiException apiFailure && apiFailure.retryable()) {
+                return UploadOutcome.retryableFailure(message, 1);
+            }
+            return UploadOutcome.failed(message);
         }
     }
 
     @Override
     public CleanupOutcome cleanup(CleanupRequest request) {
         Objects.requireNonNull(request, "request");
-        // Cleanup (remove_asset) is implemented by ticket #30; never bulk-clear here.
-        return CleanupOutcome.success(Set.of());
+        List<String> sinkAssetIds = request.sinkAssetIds().stream()
+                .filter(id -> id != null && !id.isBlank())
+                .sorted()
+                .toList();
+        if (sinkAssetIds.isEmpty()) {
+            return CleanupOutcome.success(Set.of());
+        }
+        if (!Manifest.SINK_ID.equals(request.sinkId())) {
+            return CleanupOutcome.failure(
+                    "Unsupported sinkId for Aura cleanup: " + request.sinkId(),
+                    Set.of(),
+                    Set.copyOf(sinkAssetIds));
+        }
+        try {
+            Session session = resolveSession();
+            ensureFrameAllowed(session);
+            Set<String> removed = new LinkedHashSet<>();
+            Set<String> failed = new LinkedHashSet<>();
+            String firstError = null;
+            for (int index = 0; index < sinkAssetIds.size(); index++) {
+                String sinkAssetId = sinkAssetIds.get(index);
+                try {
+                    removeAsset(session, sinkAssetId);
+                    removed.add(sinkAssetId);
+                } catch (RuntimeException failure) {
+                    if (firstError == null) {
+                        firstError = sanitize(errorMessage(failure));
+                    }
+                    for (String remaining : sinkAssetIds.subList(index, sinkAssetIds.size())) {
+                        failed.add(remaining);
+                    }
+                    break;
+                }
+            }
+            if (failed.isEmpty()) {
+                return CleanupOutcome.success(removed);
+            }
+            return CleanupOutcome.failure(
+                    firstError == null ? "Aura remove_asset failed" : firstError,
+                    removed,
+                    failed);
+        } catch (RuntimeException failure) {
+            return CleanupOutcome.failure(
+                    sanitize(errorMessage(failure)),
+                    Set.of(),
+                    Set.copyOf(sinkAssetIds));
+        }
+    }
+
+    private void removeAsset(Session session, String sinkAssetId) {
+        Map<String, Object> asset = new LinkedHashMap<>();
+        asset.put("asset_id", sinkAssetId);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("assets", List.of(asset));
+        String path = "/frames/" + encodePathSegment(config.frameId()) + "/remove_asset.json";
+        AuraHttpResponse response = send(session, "POST", path, toJson(body));
+        JsonNode root = requireJsonSuccess(response, "Aura remove_asset");
+        JsonNode numberFailed = findField(root, "number_failed");
+        if (numberFailed != null && numberFailed.isNumber() && numberFailed.asInt() > 0) {
+            String message = errorText(findField(root, "error"));
+            throw new AuraApiException("Aura remove_asset reported failures: number_failed="
+                    + numberFailed.asInt()
+                    + (message == null ? "" : ": " + message));
+        }
     }
 
     private Session resolveSession() {
@@ -363,7 +431,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
         try {
             return httpClient.send(new AuraHttpRequest(method, uri, headers, body));
         } catch (RuntimeException failure) {
-            throw new AuraApiException(
+            throw AuraApiException.retryable(
                     "Aura API request failed (" + method + " " + path + "): " + errorMessage(failure));
         }
     }
@@ -380,8 +448,12 @@ public final class AuraApiUploadAdapter implements UploadPort {
         }
         if (!response.isSuccessful()) {
             String message = responseErrorMessage(response.body());
-            throw new AuraApiException(operation + " failed with HTTP " + response.statusCode()
-                    + (message == null ? "" : ": " + message));
+            boolean retryable = response.statusCode() == 429
+                    || (response.statusCode() >= 500 && response.statusCode() <= 599);
+            throw new AuraApiException(
+                    operation + " failed with HTTP " + response.statusCode()
+                            + (message == null ? "" : ": " + message),
+                    retryable);
         }
         JsonNode root;
         try {

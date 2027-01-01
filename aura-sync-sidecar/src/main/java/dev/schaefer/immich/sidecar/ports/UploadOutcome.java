@@ -7,13 +7,23 @@ public record UploadOutcome(
         ItemStatus status,
         String sinkAssetId,
         String error,
-        int attempts) {
+        int attempts,
+        boolean retryable) {
 
     public UploadOutcome {
         Objects.requireNonNull(status, "status");
         if (attempts < 0) {
             throw new IllegalArgumentException("attempts must not be negative");
         }
+        retryable = status == ItemStatus.FAILED && retryable;
+    }
+
+    public UploadOutcome(
+            ItemStatus status,
+            String sinkAssetId,
+            String error,
+            int attempts) {
+        this(status, sinkAssetId, error, attempts, false);
     }
 
     public static UploadOutcome uploaded(String sinkAssetId) {
@@ -25,6 +35,10 @@ public record UploadOutcome(
     }
 
     public static UploadOutcome failed(String error) {
-        return new UploadOutcome(ItemStatus.FAILED, null, error, 1);
+        return new UploadOutcome(ItemStatus.FAILED, null, error, 1, false);
+    }
+
+    public static UploadOutcome retryableFailure(String error, int attempts) {
+        return new UploadOutcome(ItemStatus.FAILED, null, error, attempts, true);
     }
 }
