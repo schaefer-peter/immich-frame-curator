@@ -386,27 +386,169 @@ test_compose_requires_explicit_adapter_and_sidecar_read_only_staging() {
   fi
 }
 
-test_excluded_extensions_defaults_match_across_config_compose_and_readme() {
-  local properties_file="$REPO_ROOT/curator/src/main/resources/application.properties"
-  local properties_default compose_default readme_default
-  properties_default="$(sed -n 's/^curator\.excluded-extensions=\${CURATOR_EXCLUDED_EXTENSIONS:\(.*\)}$/\1/p' "$properties_file")"
-  compose_default="$(sed -n 's/^.*CURATOR_EXCLUDED_EXTENSIONS: "\${CURATOR_EXCLUDED_EXTENSIONS:-\(.*\)}"$/\1/p' "$COMPOSE_FILE")"
-  readme_default="$(sed -n 's/^| `CURATOR_EXCLUDED_EXTENSIONS` | `\([^`]*\)` |.*/\1/p' "$REPO_ROOT/README.md")"
-  if [[ -z "$properties_default" || -z "$compose_default" || -z "$readme_default" ]]; then
-    fail "could not read CURATOR_EXCLUDED_EXTENSIONS default from properties, compose, or README"
-  fi
-  if [[ "$properties_default" != "$compose_default" ]]; then
-    fail "compose CURATOR_EXCLUDED_EXTENSIONS default differs from application.properties"
-  fi
-  if [[ "$properties_default" != "$readme_default" ]]; then
-    fail "README CURATOR_EXCLUDED_EXTENSIONS default differs from application.properties"
-  fi
-  for extension in hif jp2 psd svg 3fr raw x3f; do
-    if [[ ",$properties_default," != *",$extension,"* ]]; then
-      fail "CURATOR_EXCLUDED_EXTENSIONS default is missing $extension"
-    fi
-  done
+config_parity_errors() {
+  local root="$1"
+  python3 - "$root" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+errors = []
+
+properties = {}
+for rel in (
+    "curator/src/main/resources/application.properties",
+    "aura-sync-sidecar/src/main/resources/application.properties",
+):
+    path = root / rel
+    for line in path.read_text().splitlines():
+        match = re.match(r"^[A-Za-z0-9_.-]+=\$\{([A-Z0-9_]+):(.*)\}$", line.strip())
+        if match:
+            var, default = match.group(1), match.group(2)
+            value = default if default else "unset"
+            if var in properties and properties[var] != value:
+                errors.append(
+                    f"conflicting defaults for {var} across application.properties files "
+                    f"({properties[var]} vs {value})"
+                )
+            else:
+                properties[var] = value
+
+readme_text = (root / "README.md").read_text()
+readme = {}
+for line in readme_text.splitlines():
+    match = re.match(r"^\|\s*`([A-Z][A-Z0-9_]*)`\s*\|\s*`?([^`|]+?)`?\s*\|", line)
+    if match:
+        readme[match.group(1)] = match.group(2).strip()
+
+compose_text = (root / "docker-compose.yml").read_text()
+compose_vars = set()
+compose_defaults = {}
+required_vars = set()
+for line in compose_text.splitlines():
+    if line.strip().startswith("#"):
+        continue
+    for match in re.finditer(r"\$\{([A-Z0-9_]+)", line):
+        compose_vars.add(match.group(1))
+    match = re.match(r'^\s*([A-Z0-9_]+):\s*"\$\{\1:-([^}]*)\}"', line)
+    if match:
+        compose_defaults[match.group(1)] = match.group(2)
+    match = re.match(r'^\s*([A-Z0-9_]+):\s*"\$\{\1:\?', line)
+    if match:
+        required_vars.add(match.group(1))
+if "CURATOR_EXCLUDED_EXTENSIONS" not in compose_defaults:
+    errors.append("could not read CURATOR_EXCLUDED_EXTENSIONS default from docker-compose.yml")
+
+env_path = root / ".env.example"
+if not env_path.is_file():
+    errors.append(".env.example is missing")
+else:
+    env_vars = set()
+    env_uncommented = set()
+    for line in env_path.read_text().splitlines():
+        match = re.match(r"^(#?)\s*([A-Z0-9_]+)=", line)
+        if match:
+            env_vars.add(match.group(2))
+            if match.group(1) == "":
+                env_uncommented.add(match.group(2))
+    if compose_vars != env_vars:
+        errors.append(
+            ".env.example variables differ from docker-compose.yml "
+            f"(missing: {sorted(compose_vars - env_vars)}; extra: {sorted(env_vars - compose_vars)})"
+        )
+    for var in sorted(required_vars):
+        if var not in env_uncommented:
+            errors.append(f".env.example must define required variable {var} uncommented")
+
+if ".env.example" not in readme_text:
+    errors.append("README must reference .env.example instead of duplicating the env template")
+
+for var, default in sorted(properties.items()):
+    if var not in readme:
+        errors.append(f"README configuration table is missing {var}")
+    elif var == "AURA_TOKEN_CACHE_FILE":
+        if readme[var] != "<state>/sidecar/aura-token.json":
+            errors.append(
+                f"README default for {var} ({readme[var]}) differs from expected derived default "
+                "<state>/sidecar/aura-token.json"
+            )
+    elif readme[var] != default:
+        errors.append(
+            f"README default for {var} ({readme[var]}) differs from application.properties ({default})"
+        )
+
+for var, default in sorted(compose_defaults.items()):
+    if not default:
+        continue
+    if var == "CURATOR_DRY_RUN":
+        if default != "false":
+            errors.append(
+                f"docker-compose.yml CURATOR_DRY_RUN override expected false, got {default}"
+            )
+        continue
+    if var not in properties:
+        errors.append(f"docker-compose.yml default for {var} has no application.properties default to compare")
+    elif properties[var] != default:
+        errors.append(
+            f"docker-compose.yml default for {var} ({default}) differs from "
+            f"application.properties ({properties[var]})"
+        )
+
+extensions = properties.get("CURATOR_EXCLUDED_EXTENSIONS", "")
+for extension in ("hif", "jp2", "psd", "svg", "3fr", "raw", "x3f"):
+    if f",{extension}," not in f",{extensions},":
+        errors.append(f"CURATOR_EXCLUDED_EXTENSIONS default is missing {extension}")
+
+for error in errors:
+    print(error)
+PY
 }
+
+test_config_defaults_parity() {
+  local errors
+  if ! errors="$(config_parity_errors "$REPO_ROOT")"; then
+    fail "config parity checker did not run successfully"
+    return
+  fi
+  if [[ -n "$errors" ]]; then
+    while IFS= read -r line; do fail "$line"; done <<< "$errors"
+  fi
+}
+
+test_config_defaults_parity_detects_drift() {
+  local fixture="$TEST_ROOT/config-parity-drift"
+  local errors
+  mkdir -p "$fixture/curator/src/main/resources" "$fixture/aura-sync-sidecar/src/main/resources"
+  cp "$REPO_ROOT/docker-compose.yml" "$fixture/docker-compose.yml"
+  cp "$REPO_ROOT/README.md" "$fixture/README.md"
+  cp "$REPO_ROOT/.env.example" "$fixture/.env.example"
+  cp "$REPO_ROOT/curator/src/main/resources/application.properties" \
+    "$fixture/curator/src/main/resources/application.properties"
+  cp "$REPO_ROOT/aura-sync-sidecar/src/main/resources/application.properties" \
+    "$fixture/aura-sync-sidecar/src/main/resources/application.properties"
+  sed -i 's/CURATOR_BATCH_SIZE:30/CURATOR_BATCH_SIZE:40/' \
+    "$fixture/curator/src/main/resources/application.properties"
+  if ! errors="$(config_parity_errors "$fixture")"; then
+    fail "config parity checker did not run successfully on drift fixture"
+    return
+  fi
+  if [[ "$errors" != *"README default for CURATOR_BATCH_SIZE"* ]]; then
+    fail "config parity checker did not report CURATOR_BATCH_SIZE drift: ${errors:-<no errors>}"
+  fi
+}
+
+test_config_defaults_parity_reports_checker_failure() {
+  local fixture="$TEST_ROOT/config-parity-missing"
+  mkdir -p "$fixture"
+  if config_parity_errors "$fixture" >/dev/null 2>&1; then
+    fail "config parity checker should fail when input files are missing"
+  fi
+}
+
+run_test config_defaults_parity test_config_defaults_parity
+run_test config_defaults_parity_detects_drift test_config_defaults_parity_detects_drift
+run_test config_defaults_parity_reports_checker_failure test_config_defaults_parity_reports_checker_failure
 
 run_test missing_manifest_and_new_batch_runs_post_sidecar test_missing_manifest_and_new_batch_runs_post_sidecar
 run_test open_batch_retry_then_curator_exit_3_is_expected_skip test_open_batch_retry_then_curator_exit_3_is_expected_skip
@@ -423,7 +565,6 @@ run_test curator_flags_are_forwarded test_curator_flags_are_forwarded
 run_test discard_open_batch_skips_failing_pre_sidecar_and_reaches_curator test_discard_open_batch_skips_failing_pre_sidecar_and_reaches_curator
 run_test discard_open_batch_still_fails_when_curator_fails test_discard_open_batch_still_fails_when_curator_fails
 run_test compose_requires_explicit_adapter_and_sidecar_read_only_staging test_compose_requires_explicit_adapter_and_sidecar_read_only_staging
-run_test excluded_extensions_defaults_match_across_config_compose_and_readme test_excluded_extensions_defaults_match_across_config_compose_and_readme
 run_test wrapper_honors_custom_dotenv_host_dirs test_wrapper_honors_custom_dotenv_host_dirs
 run_test wrapper_does_not_export_default_host_dirs_to_compose test_wrapper_does_not_export_default_host_dirs_to_compose
 
