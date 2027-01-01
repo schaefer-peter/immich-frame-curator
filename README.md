@@ -1,59 +1,337 @@
 # Immich Frame Curator
 
-Minimal Java 21 + Gradle + Quarkus scaffold for a seasonal photo curator that reads metadata from Immich and exports to a pluggable frame sink.
+Seasonal photo curator for Immich that stages a batch and hands it to a one-shot
+`aura-sync-sidecar` for delivery to an Aura Frames Aspen (1600×1200, 4:3). Both
+applications run as one-shot jobs orchestrated by a NAS cron wrapper; there is no
+long-running daemon or watcher.
+
+See [docs/adr/0002-aura-integration.md](docs/adr/0002-aura-integration.md) for the
+integration design, [GLOSSARY.md](GLOSSARY.md) for vocabulary, and
+[docs/spikes/aura-spike-runbook.md](docs/spikes/aura-spike-runbook.md) for the
+manual Aura spike (still pending human execution against a real frame).
 
 ## Requirements
 
 - JDK 21
 - Gradle wrapper included (`./gradlew`)
+- Docker + Docker Compose for the NAS deployment (images target `linux/amd64`)
 
-## Commands
+## Repository layout
+
+| Path | Purpose |
+| --- | --- |
+| `manifest/` | Shared manifest v1 and batch-result contracts/validators |
+| `curator/` | Reads Immich metadata, downloads originals, stages batches, writes manifests, reconciles results |
+| `aura-sync-sidecar/` | Validates manifests, prepares JPEGs, uploads via `UploadPort`, writes per-batch results, cleans up tracked assets |
+| `scripts/run-curation.sh` | NAS one-shot orchestration wrapper |
+| `scripts/test-run-curation.sh` | Automated wrapper tests with fake curator/sidecar commands |
+| `scripts/verify-e2e.sh` | Fixture-based sidecar dry-run/manual-export end-to-end verification |
+| `docker-compose.yml` | One-shot `curator` and `sidecar` services with shared volumes |
+| `.github/workflows/` | CI tests/image checks and GHCR publishing workflows |
+
+## Build and test
 
 ```bash
 # Run tests
 ./gradlew test
 
-# Start Quarkus dev mode
-./gradlew quarkusDev
+# Static analysis and tests used by CI
+./gradlew test checkstyleMain checkstyleTest spotbugsMain --no-daemon
 
-# Build
-./gradlew build
+# Build Quarkus application jars
+./gradlew :curator:quarkusBuild --no-daemon
+./gradlew :aura-sync-sidecar:quarkusBuild --no-daemon
 
-# Run a single dry-run curation pass
-java -jar build/quarkus-app/quarkus-run.jar --dry-run
+# Artifacts
+#   curator/build/quarkus-app/quarkus-run.jar
+#   aura-sync-sidecar/build/quarkus-app/quarkus-run.jar
+
+# Run a single dry-run curation pass from the built curator jar
+java -jar curator/build/quarkus-app/quarkus-run.jar --dry-run
+
+# Wrapper tests (no Docker, Immich or Aura needed)
+bash scripts/test-run-curation.sh
+
+# Fixture-based sidecar end-to-end verification (no live Immich/Aura)
+bash scripts/verify-e2e.sh
 ```
 
-## Contributing
+Quarkus dev mode: `./gradlew :curator:quarkusDev` (or the sidecar equivalent).
 
-Changes go through pull requests. CI runs the tests and build for every pull request.
+`verify-e2e.sh` builds the sidecar jar (set `SKIP_BUILD=1` to reuse an existing
+build), creates a temporary schema-v1 manifest and staged JPEG, and checks:
+
+- `SIDECAR_ADAPTER=dry-run`: exit `0`, per-batch result and sidecar state files, no export files.
+- `SIDECAR_ADAPTER=manual-export`: exit `0`, prepared JPEG plus `result.json` in the export volume.
+- Missing/unknown adapter and `aura-api` with missing credentials: exit `1` with no fallback export.
+
+This verification runs with synthetic fixture data only; it does not exercise live
+Immich or Aura and does not validate the unofficial Aura API. The manual spike in
+[docs/spikes/aura-spike-runbook.md](docs/spikes/aura-spike-runbook.md) remains the
+only live Aura verification.
+
+## Container images
+
+| Image | Target | Published from |
+| --- | --- | --- |
+| `ghcr.io/schaefer-peter/immich-frame-curator` | `linux/amd64` | `.github/workflows/publish-curator.yml` |
+| `ghcr.io/schaefer-peter/aura-sync-sidecar` | `linux/amd64` | `.github/workflows/publish-sidecar.yml` |
+
+Both publish workflows run on pushes to `main` and on `workflow_dispatch`, log in to
+GHCR with `GITHUB_TOKEN`, and push `sha-<short>` tags plus `latest` on the default
+branch. Pull requests do not publish images; CI builds both images without pushing to
+validate the Containerfiles.
+
+Local image builds from the repository root:
+
+```bash
+docker build --platform linux/amd64 -f curator/Containerfile.jvm -t immich-frame-curator .
+docker build --platform linux/amd64 -f aura-sync-sidecar/Containerfile.jvm -t aura-sync-sidecar .
+```
+
+Both images run as non-root uid/gid `10001`, use a one-shot `java -jar` entrypoint,
+and bake no secrets. The sidecar image defaults to `/staging`, `/state`, `/export`
+via `SIDECAR_STAGING_DIR`, `SIDECAR_STATE_DIR`, `SIDECAR_EXPORT_DIR`; the curator image
+defaults to `/staging` and `/state/curator/state.json`.
 
 ## Configuration
 
-| Property | Environment | Default | Purpose |
+Curator defaults (from `curator/src/main/resources/application.properties`):
+
+| Environment | Default | Purpose |
+| --- | --- | --- |
+| `IMMICH_BASE_URL` | `http://localhost:2283` | Immich server URL |
+| `IMMICH_API_KEY` | unset | Read-only Immich API key (`x-api-key`) |
+| `IMMICH_SEARCH_MAX_PAGES` | `100` | Safety cap for Immich metadata search pages |
+| `IMMICH_DOWNLOAD_MAX_ATTEMPTS` | `3` | Attempts per original download |
+| `IMMICH_DOWNLOAD_RETRY_DELAY_MS` | `500` | Delay between download retries |
+| `CURATOR_STAGING_DIR` | `./staging` | Staging directory for batches and `manifest.json` |
+| `CURATOR_STATE_FILE` | `./data/state.json` | Curator JSON state file |
+| `CURATOR_SIDECAR_RESULTS_DIR` | unset | Sidecar results dir; when unset, a state file at `/state/curator/state.json` derives `/state/results`, otherwise `results` next to the state file |
+| `CURATOR_STAGING_RETENTION` | `1` | Successful batch directories retained after a successful result (minimum `1`) |
+| `CURATOR_DRY_RUN` | `true` | Default dry-run mode for curator runs |
+| `CURATOR_TIMEZONE` | `UTC` | Timezone for same-day runs and fallback capture dates |
+| `CURATOR_COOLDOWN_DAYS` | `30` | Days before a shown asset is eligible again |
+| `CURATOR_DEDUP_WINDOW_MINUTES` | `10` | Burst/series grouping window (anchored at first shot) |
+| `CURATOR_MAX_PER_SERIES` | `1` | Assets kept per burst group |
+| `CURATOR_WINDOW_DAYS` | `14` | Seasonal day-of-year window around today |
+| `CURATOR_BATCH_SIZE` | `30` | Maximum assets per curation batch |
+| `CURATOR_MAX_PER_DAY` | `3` | Soft cap per capture day before backfill (`0` disables) |
+| `CURATOR_MAX_PER_YEAR` | `10` | Soft cap per capture year before backfill (`0` disables) |
+| `CURATOR_INCLUDE_FAVORITES_ONLY` | `false` | Restrict selection to favorites |
+| `CURATOR_EXCLUDE_VIDEOS` | `true` | Exclude video assets |
+| `CURATOR_EXCLUDE_SCREENSHOTS` | `true` | Exclude screenshot assets by filename |
+| `CURATOR_EXCLUDED_EXTENSIONS` | `nef,cr2,cr3,arw,dng,rw2,orf,raf,pef,srw` | Comma-separated filename extensions to exclude |
+| `CURATOR_MIN_WIDTH` | `800` | Minimum width filter (portrait-aware) |
+| `CURATOR_MIN_HEIGHT` | `600` | Minimum height filter (portrait-aware) |
+| `CURATOR_PREFERRED_WIDTH` | `1600` | Preferred frame width (Aura Aspen: 1600 px) |
+| `CURATOR_PREFERRED_HEIGHT` | `1200` | Preferred frame height (Aura Aspen: 1200 px) |
+
+CLI flags: `--dry-run` and `--discard-open-batch`.
+
+Sidecar defaults (from `aura-sync-sidecar/src/main/resources/application.properties`):
+
+| Environment | Default | Purpose |
+| --- | --- | --- |
+| `SIDECAR_STAGING_DIR` | `/staging` | Staging volume mount (read-only in the sidecar) |
+| `SIDECAR_STATE_DIR` | `/state` | Writable state volume (`sidecar-state.json`, `results/`, token cache) |
+| `SIDECAR_EXPORT_DIR` | `/export` | Writable manual-export volume |
+| `SIDECAR_ADAPTER` | unset | **Required explicitly**: `aura-api`, `manual-export`, or `dry-run` |
+| `SIDECAR_UPLOAD_DELAY_BETWEEN_ASSETS_MS` | `2000` | Sequential upload delay between assets |
+| `SIDECAR_UPLOAD_MAX_ATTEMPTS` | `3` | Attempts per item on retryable failure |
+| `SIDECAR_UPLOAD_RETRY_BACKOFF_MS` | `2000,4000,8000` | Retry backoff schedule in milliseconds |
+| `SIDECAR_CLEANUP_MIN_SUCCESS_RATIO` | `1.0` | Batch acceptance/cleanup threshold in `[0, 1]`; `0` disables cleanup and requires 100% acceptance |
+| `SIDECAR_PRESENTATION_LANDSCAPE` | `crop` | Aura presentation mode for landscape photos |
+| `SIDECAR_PRESENTATION_PORTRAIT` | `fit` | Aura presentation mode for portrait photos |
+| `AURA_API_BASE_URL` | `https://api.pushd.com/v5` | Unofficial Aura API base URL |
+| `AURA_USER_ID` | unset | Pre-provisioned Aura user ID (required for `aura-api` with login disabled) |
+| `AURA_AUTH_TOKEN` | unset | Pre-provisioned Aura auth token (required for `aura-api` with login disabled) |
+| `AURA_FRAME_ID` | unset | Target frame ID; must be present in `AURA_FRAME_ALLOWLIST` |
+| `AURA_FRAME_ALLOWLIST` | unset | Mandatory comma-separated allowlist of frame IDs; sidecar refuses missing/non-matching IDs |
+| `AURA_TOKEN_CACHE_FILE` | `<state>/aura-token.json` | Cached token file when login renewal is enabled |
+| `AURA_COGNITO_REGION` | `us-east-1` | Cognito region for S3 upload credentials |
+| `AURA_COGNITO_IDENTITY_POOL_ID` | `us-east-1:b92826c0-8274-43db-abff-136977c13598` | Cognito identity pool for upload credentials |
+| `AURA_S3_BUCKET` | `images.senseapp.co` | Aura image upload bucket |
+| `AURA_LOGIN_ENABLED` | `false` | Opt-in email/password login for token renewal |
+| `AURA_EMAIL` | unset | Required when `AURA_LOGIN_ENABLED=true` |
+| `AURA_PASSWORD` | unset | Required when `AURA_LOGIN_ENABLED=true` |
+
+Secrets are supplied through environment variables or a local `chmod 600` `.env`
+file; never commit real secrets. `.env` and secret-like files are ignored by both
+`.gitignore` and `.dockerignore`, and no secrets are baked into images or
+`docker-compose.yml`. The Java processes read environment variables (not Docker
+secret files); if an operator stores values in Docker secrets, export them into the
+environment before invoking Compose. There is no silent fallback: a missing required
+value fails loudly.
+
+## NAS deployment with Docker Compose
+
+`docker-compose.yml` defines two one-shot services sharing host bind-mount
+directories (configurable via `STAGING_HOST_DIR`, `STATE_HOST_DIR`,
+`EXPORT_HOST_DIR`; defaults `./data/staging`, `./data/state`, `./data/export` next
+to the compose file):
+
+| Mount | Sidecar | Curator | Contents |
 | --- | --- | --- | --- |
-| `immich.base-url` | `IMMICH_BASE_URL` | `http://localhost:2283` | Immich server URL |
-| `immich.api-key` | `IMMICH_API_KEY` | unset | Read-only Immich API key (`x-api-key`) |
-| `immich.search.max-pages` | `IMMICH_SEARCH_MAX_PAGES` | `100` | Safety cap for Immich metadata search pages |
-| `curator.window-days` | `CURATOR_WINDOW_DAYS` | `14` | Seasonal day-of-year window around today |
-| `curator.state-file` | `CURATOR_STATE_FILE` | `./data/state.json` | Local JSON state file |
-| `curator.timezone` | `CURATOR_TIMEZONE` | `UTC` | Timezone for same-day runs and fallback capture dates |
-| `curator.cooldown-days` | `CURATOR_COOLDOWN_DAYS` | `30` | Days before a shown asset is eligible again |
-| `curator.dedup-window-minutes` | `CURATOR_DEDUP_WINDOW_MINUTES` | `10` | Burst/series grouping window (anchored at the first shot) |
-| `curator.max-per-series` | `CURATOR_MAX_PER_SERIES` | `1` | Assets kept per burst group |
-| `curator.batch-size` | `CURATOR_BATCH_SIZE` | `30` | Maximum assets per curation batch |
-| `curator.max-per-day` | `CURATOR_MAX_PER_DAY` | `3` | Soft cap per capture day before backfill (`0` disables) |
-| `curator.max-per-year` | `CURATOR_MAX_PER_YEAR` | `10` | Soft cap per capture year before backfill (`0` disables) |
-| `curator.include-favorites-only` | `CURATOR_INCLUDE_FAVORITES_ONLY` | `false` | Restrict selection to favorites |
-| `curator.exclude-videos` | `CURATOR_EXCLUDE_VIDEOS` | `true` | Exclude video assets |
-| `curator.exclude-screenshots` | `CURATOR_EXCLUDE_SCREENSHOTS` | `true` | Exclude screenshot assets by filename |
-| `curator.excluded-extensions` | `CURATOR_EXCLUDED_EXTENSIONS` | `nef,cr2,cr3,arw,dng,rw2,orf,raf,pef,srw` | Comma-separated filename extensions to exclude |
-| `curator.min-width` | `CURATOR_MIN_WIDTH` | `800` | Minimum width filter (portrait-aware, compared against the shorter/longer side) |
-| `curator.min-height` | `CURATOR_MIN_HEIGHT` | `600` | Minimum height filter (portrait-aware, compared against the shorter/longer side) |
-| `curator.preferred-width` | `CURATOR_PREFERRED_WIDTH` | `1600` | Preferred frame width (Aura Frames Aspen: 1600 px) |
-| `curator.preferred-height` | `CURATOR_PREFERRED_HEIGHT` | `1200` | Preferred frame height (Aura Frames Aspen: 1200 px) |
-| `curator.dry-run` | `CURATOR_DRY_RUN` | `true` | Default dry-run mode for CLI runs |
-| `curator.staging-dir` | `CURATOR_STAGING_DIR` | `./staging` | Local staging directory |
+| `/staging` | read-only | read-write | `manifest.json` and `batches/<batchId>/...` |
+| `/state` | read-write | read-write | `/state/curator/state.json`, `/state/results/<batchId>.json`, `/state/sidecar-state.json`, `/state/aura-token.json` |
+| `/export` | read-write | not mounted | `/export/<batchId>/<asset>-<localId>.jpg` and `result.json` for manual export |
 
-The Immich integration only reads asset metadata from `POST /api/search/metadata`; image binaries are not downloaded. `SeasonalCuratorService.run()` uses the injected clock and configured `FrameSink` in dry-run mode by default. Live syncs record `lastShownAt`, `uploadedAssets`, burst deduplication, cooldown state, and `lastSuccessfulRunDate` in the JSON state file. Batch selection applies soft per-day and per-year caps in score order and backfills remaining slots when fewer diverse candidates are available. A second live run on the same local calendar date is skipped unless explicitly forced with `run(dryRun, true)`.
+The containers run as uid/gid `10001`, so prepare the host directories before the
+first run (paths shown for a Synology volume):
 
-See [docs/adr/0001-architecture.md](docs/adr/0001-architecture.md) for the architecture decisions.
+```bash
+sudo mkdir -p /volume1/docker/immich-frame-curator/data/{staging,state,export}
+sudo chown -R 10001:10001 /volume1/docker/immich-frame-curator/data
+```
+
+Create `/volume1/docker/immich-frame-curator/.env` (`chmod 600`, not committed):
+
+```dotenv
+# Required compose settings
+IMMICH_BASE_URL=http://immich.lan:2283
+IMMICH_API_KEY=replace-with-readonly-immich-api-key
+STAGING_HOST_DIR=/volume1/docker/immich-frame-curator/data/staging
+STATE_HOST_DIR=/volume1/docker/immich-frame-curator/data/state
+EXPORT_HOST_DIR=/volume1/docker/immich-frame-curator/data/export
+
+# Pick one adapter explicitly: aura-api, manual-export, or dry-run
+SIDECAR_ADAPTER=aura-api
+
+# Required when SIDECAR_ADAPTER=aura-api with login disabled (default)
+AURA_FRAME_ID=replace-with-allowlisted-frame-id
+AURA_FRAME_ALLOWLIST=replace-with-allowlisted-frame-id
+AURA_USER_ID=replace-with-aura-user-id
+AURA_AUTH_TOKEN=replace-with-aura-auth-token
+
+# Optional site overrides (defaults shown in tables above)
+CURATOR_TIMEZONE=UTC
+CURATOR_DRY_RUN=false
+```
+
+Compose requires `IMMICH_BASE_URL`, `IMMICH_API_KEY` and `SIDECAR_ADAPTER` using
+`${VAR:?...}` interpolation, so missing values fail before a container starts.
+Aura credentials are passed through and validated by the `aura-api` adapter; a
+missing frame ID/allowlist or credential fails with exit code `1` and never falls
+back to another adapter. The `curator` service sets
+`CURATOR_STAGING_DIR=/staging`, `CURATOR_STATE_FILE=/state/curator/state.json`,
+`CURATOR_SIDECAR_RESULTS_DIR=/state/results` and live `CURATOR_DRY_RUN` default
+`false` (the image's own default for direct jar runs is `true`).
+
+Typical one-time commands from the compose directory:
+
+```bash
+docker compose pull
+# Dry-run curation (no staging/state changes):
+docker compose run --rm curator --dry-run
+# Run the sidecar once (retries the current batch if its result is open):
+docker compose run --rm sidecar
+# Discard a permanently broken open batch, then allow a new batch next run:
+docker compose run --rm curator --discard-open-batch
+```
+
+Explicit fallback: set `SIDECAR_ADAPTER=manual-export` (for example in `.env` or as
+`SIDECAR_ADAPTER=manual-export docker compose run --rm sidecar`). The sidecar then
+writes prepared JPEGs and `result.json` under `/export/<batchId>/` for upload via
+Aura's official web uploader or USB/SD card. There is no automatic fallback from
+`aura-api` to manual export.
+
+### Scheduled orchestration (cron wrapper)
+
+Install `scripts/run-curation.sh` next to the compose project (or set
+`COMPOSE_FILE=/path/to/docker-compose.yml`). It runs the orchestration sequence on
+the host:
+
+1. If `/staging/manifest.json` does **not** exist, skip the pre-run sidecar (there is
+   no batch to retry).
+2. If a manifest exists, run the sidecar first to retry any open batch.
+   - exit `0` (success/skipped): continue.
+   - exit `2` (partial): log it, remember the partial outcome, and continue; the
+     curator will normally report the open batch.
+   - exit `1` (fatal/config/validation) or any other code: abort with exit `1` before
+     curation so a broken sidecar configuration does not accumulate new batches.
+3. Run the curator.
+   - exit `0`: completed. Record the manifest `batchId` before and after the curator
+     run; the curator may create a new batch, skip because today's run already
+     happened, or find no candidates.
+   - exit `3`: open-batch skip, treated as an expected success (not a failure); no
+     post-run sidecar.
+   - exit `1` or other: failure; no post-run sidecar.
+4. Run the sidecar again **only** when the curator exited `0` and the manifest
+   `batchId` is present and changed from the value before the curator run. A missing
+   or unchanged manifest means no new batch, so the post-run sidecar is skipped.
+   - post-sidecar exit `2` -> overall exit `2`; exit `1`/other -> overall exit `1`.
+
+Wrapper exit codes:
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success or expected skip (curator exit `3`, same-day skip, or no new batch) |
+| `2` | Sidecar reported a partial upload (open batch remains for retry) |
+| `1` | Fatal error: curator error, sidecar fatal/config/validation error, or unexpected exit code |
+
+Wrapper settings: `COMPOSE_FILE` (default `../docker-compose.yml` relative to the
+script), `DOCKER_BIN` (default `docker`), `STAGING_HOST_DIR` (default `./data/staging`
+relative to the compose directory), `STAGING_DIR` (override manifest lookup path),
+and `SIDECAR_COMMAND` / `CURATOR_COMMAND` for tests. All wrapper arguments are
+forwarded to the curator, e.g. `scripts/run-curation.sh --discard-open-batch`.
+
+Example Synology Task Scheduler / cron entry (run daily at 06:00 and keep a log):
+
+```cron
+0 6 * * * /volume1/docker/immich-frame-curator/scripts/run-curation.sh >> /volume1/docker/immich-frame-curator/data/run-curation.log 2>&1
+```
+
+The wrapper tests (`bash scripts/test-run-curation.sh`) cover missing manifests,
+open-batch retry followed by curator exit `3`, new-batch post-sidecar execution,
+same-day/no-new-batch skips, partial/fatal sidecar handling, curator errors, flag
+forwarding, and assert that Compose requires an explicit adapter and mounts staging
+read-only for the sidecar.
+
+## Batch lifecycle, results, and retention
+
+- `/staging/manifest.json` is written atomically by the curator (schema v1,
+  `sinkId=aura`, `cleanupPolicy=replace-tracked|none`, SHA-256 per staged file).
+  Staged originals live under `/staging/batches/<batchId>/` with relative
+  `stagedFile` paths.
+- Sidecar results are versioned per-batch files at
+  `/state/results/<batchId>.json` (statuses `success`, `partial`, `failed`,
+  `discarded`; item statuses `uploaded`, `skipped`, `failed`). Sidecar tracking state
+  is `/state/sidecar-state.json`.
+- A missing result for the current manifest, or a `partial`/`failed` result, is an
+  open batch. The curator refuses to create a new batch (`3`) until the sidecar
+  succeeds/retries or an operator runs `--discard-open-batch` (which records the
+  batch as discarded in curator state; partial Aura assets remain tracked and are
+  cleaned up when a later batch is accepted).
+- Curator reconciles confirmed sidecar uploads into curator state/cooldown only for
+  items with a `sinkAssetId`; staging alone does not mark uploads confirmed.
+- Cleanup removes only previously tracked Aura assets not in the accepted current
+  batch, and only when the success ratio meets `SIDECAR_CLEANUP_MIN_SUCCESS_RATIO`
+  (`0` disables cleanup). Untracked frame content is never removed.
+- Old batch directories under `/staging/batches` are pruned only after the current
+  batch has a successful sidecar result; `CURATOR_STAGING_RETENTION` defaults to
+  keeping the last successful batch (`1`), while open/partial batches remain for
+  retries.
+- Manual export writes prepared JPEGs and `result.json` under
+  `/export/<batchId>/`; it does not track remote Aura assets and cleanup is a no-op.
+
+Exit codes:
+
+| Component | `0` | `1` | `2` | `3` |
+| --- | --- | --- | --- | --- |
+| Curator | Completed (new batch or skip/no-selection/dry-run) | Error | — | Skipped because a batch is open |
+| Sidecar | Success or skipped (already successful batch) | Fatal/config/validation error (or failed result) | Partial upload (open batch remains) | — |
+| Wrapper | Success or expected skip | Fatal error | Partial upload | — |
+
+## Aura API status
+
+The Aura API adapter is implemented behind `UploadPort` from unofficial community
+observations. The manual spike against a real frame is still pending human
+execution; do not treat private API behavior as live-verified. See
+[docs/spikes/aura-spike-runbook.md](docs/spikes/aura-spike-runbook.md) and
+[docs/spikes/aura-spike-results.md](docs/spikes/aura-spike-results.md). Automated
+tests and `scripts/verify-e2e.sh` use fakes/fixtures only and make no live Aura,
+S3, Cognito, or Immich calls.
+
+See [docs/adr/0001-architecture.md](docs/adr/0001-architecture.md) for the original
+architecture decisions.

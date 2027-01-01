@@ -1,0 +1,42 @@
+# Build the aura-sync-sidecar Quarkus application from the repository root build context:
+#   docker build --platform linux/amd64 -f aura-sync-sidecar/Containerfile.jvm -t aura-sync-sidecar .
+FROM eclipse-temurin:21-jdk AS build
+
+WORKDIR /workspace
+
+COPY gradlew gradlew
+COPY gradle gradle
+COPY settings.gradle.kts build.gradle.kts gradle.properties ./
+COPY config config
+COPY manifest manifest
+# settings.gradle.kts includes the curator project unconditionally, so the
+# directory must exist during Gradle configuration even though only the
+# sidecar module is built here.
+COPY curator curator
+COPY aura-sync-sidecar aura-sync-sidecar
+
+RUN chmod +x gradlew \
+    && ./gradlew :aura-sync-sidecar:quarkusBuild --no-daemon
+
+FROM eclipse-temurin:21-jre AS runtime
+
+LABEL org.opencontainers.image.source="https://github.com/schaefer-peter/immich-frame-curator" \
+      org.opencontainers.image.title="aura-sync-sidecar" \
+      org.opencontainers.image.description="One-shot Aura Frame upload sidecar for curator staging batches"
+
+RUN groupadd --gid 10001 sidecar \
+    && useradd --uid 10001 --gid sidecar --home-dir /app --shell /usr/sbin/nologin sidecar \
+    && mkdir -p /staging /state /export \
+    && chown -R sidecar:sidecar /staging /state /export
+
+WORKDIR /app
+
+COPY --from=build --chown=sidecar:sidecar /workspace/aura-sync-sidecar/build/quarkus-app/ /app/
+
+ENV SIDECAR_STAGING_DIR=/staging \
+    SIDECAR_STATE_DIR=/state \
+    SIDECAR_EXPORT_DIR=/export
+
+USER sidecar
+
+ENTRYPOINT ["java", "-jar", "/app/quarkus-run.jar"]
