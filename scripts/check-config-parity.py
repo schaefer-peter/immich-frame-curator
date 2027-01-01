@@ -465,10 +465,12 @@ def split_csv(value: str) -> list[str]:
 
 
 def check_properties_against_readme(
-    root: Path, env_defaults: dict[str, str], readme_text: str, errors: list[str]
+    env_defaults: dict[str, str],
+    readme_text: str,
+    expected_token_cache: str | None,
+    errors: list[str],
 ) -> None:
     readme = parse_readme_table(readme_text)
-    expected_token_cache = derived_token_cache_default(root, errors)
     for var, default in sorted(env_defaults.items()):
         if var not in readme:
             errors.append(f"README configuration table is missing {var}")
@@ -485,7 +487,10 @@ def check_properties_against_readme(
 
 
 def check_readme_prose_defaults(
-    env_defaults: dict[str, str], readme_text: str, errors: list[str]
+    env_defaults: dict[str, str],
+    readme_text: str,
+    expected_token_cache: str | None,
+    errors: list[str],
 ) -> None:
     excluded_prose = re.search(
         r"Other formats Immich\s+accepts that the sidecar cannot decode(.*?)"
@@ -553,6 +558,31 @@ def check_readme_prose_defaults(
                 f"README CURATOR_STAGING_RETENTION prose default ({documented_retention}) "
                 f"differs from application.properties ({expected_retention})"
             )
+
+    token_cache_prose = re.search(
+        r"the\s+token\s+cache\s+defaults\s+to\s+`([^`]+)`",
+        readme_text,
+        re.S,
+    )
+    if not token_cache_prose:
+        errors.append("could not read token cache prose default from README")
+    else:
+        documented_token_cache = token_cache_prose.group(1)
+        expected_state_dir = env_defaults.get("SIDECAR_STATE_DIR")
+        if expected_token_cache is None:
+            errors.append("SidecarStateLayout token cache default is unavailable for README prose")
+        elif expected_state_dir is None or expected_state_dir in ("", "unset"):
+            errors.append(
+                "application.properties is missing SIDECAR_STATE_DIR default "
+                "for README token cache prose"
+            )
+        else:
+            expected_token_cache_prose = expected_token_cache.replace("<state>", expected_state_dir)
+            if documented_token_cache != expected_token_cache_prose:
+                errors.append(
+                    f"README token cache prose default ({documented_token_cache}) differs from "
+                    f"SidecarStateLayout/application.properties ({expected_token_cache_prose})"
+                )
 
 
 def parse_compose(compose_text: str, errors: list[str]) -> ComposeConfig:
@@ -654,38 +684,59 @@ def check_readme_env_template(
     fence_char = ""
     fence_length = 0
     block_vars: set[str] = set()
+    indented_block_vars: set[str] = set()
+    env_assignment = re.compile(
+        r"^\s*(?:#\s*)?(?:export\s+)?([A-Z][A-Z0-9_]*)\s*="
+    )
 
     def flush_block() -> None:
         if len(block_vars) >= 2:
             duplicated.update(block_vars)
         block_vars.clear()
 
+    def flush_indented_block() -> None:
+        if len(indented_block_vars) >= 2:
+            duplicated.update(indented_block_vars)
+        indented_block_vars.clear()
+
     for line in readme_text.splitlines():
         stripped = line.strip()
         fence_match = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
-        if not in_fence:
-            if fence_match:
-                fence_char = fence_match.group(1)[0]
-                fence_length = len(fence_match.group(1))
-                in_fence = True
-                block_vars.clear()
+        if in_fence:
+            if (
+                fence_match
+                and fence_match.group(1)[0] == fence_char
+                and len(fence_match.group(1)) >= fence_length
+                and not fence_match.group(2).strip()
+            ):
+                flush_block()
+                in_fence = False
+                fence_char = ""
+                fence_length = 0
+                continue
+            match = env_assignment.match(line)
+            if match and match.group(1) in known_env_vars:
+                block_vars.add(match.group(1))
             continue
-        if (
-            fence_match
-            and fence_match.group(1)[0] == fence_char
-            and len(fence_match.group(1)) >= fence_length
-            and not fence_match.group(2).strip()
-        ):
-            flush_block()
-            in_fence = False
-            fence_char = ""
-            fence_length = 0
+        if fence_match:
+            flush_indented_block()
+            fence_char = fence_match.group(1)[0]
+            fence_length = len(fence_match.group(1))
+            in_fence = True
+            block_vars.clear()
             continue
-        match = re.match(r"^\s*(?:#\s*)?(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=", line)
-        if match and match.group(1) in known_env_vars:
-            block_vars.add(match.group(1))
+        if not stripped:
+            flush_indented_block()
+            continue
+        if line.startswith("    ") or line.startswith("\t"):
+            match = env_assignment.match(line)
+            if match and match.group(1) in known_env_vars:
+                indented_block_vars.add(match.group(1))
+        else:
+            flush_indented_block()
     if in_fence:
         flush_block()
+    flush_indented_block()
     if duplicated:
         errors.append(
             "README appears to duplicate .env template entries: "
@@ -743,18 +794,44 @@ def check_host_path_defaults(
     active_compose = "\n".join(
         line for line in compose_text.splitlines() if not line.strip().startswith("#")
     )
+    occurrences: dict[str, list[tuple[str, str]]] = {var: [] for var in HOST_DIR_VARS}
+    for match in re.finditer(r"\$\{([A-Za-z0-9_]+)([^}]*)\}", active_compose):
+        var = match.group(1)
+        if var in occurrences:
+            occurrences[var].append((match.group(2), match.group(0)))
+    for match in re.finditer(
+        r"(?<!\$)\$(?!\{)(STAGING_HOST_DIR|STATE_HOST_DIR|EXPORT_HOST_DIR)\b",
+        active_compose,
+    ):
+        occurrences[match.group(1)].append(("", match.group(0)))
+
     compose_host_defaults: dict[str, str] = {}
     for var in HOST_DIR_VARS:
-        matches = re.findall(rf"\$\{{{var}:-([^}}]*)\}}", active_compose)
-        if not matches:
-            errors.append(f"docker-compose.yml is missing a default for {var}")
+        if not occurrences[var]:
+            errors.append(f"docker-compose.yml is missing a reference to {var}")
             continue
-        if len(set(matches)) > 1:
+        defaults: list[str] = []
+        for rest, raw in occurrences[var]:
+            if not rest.startswith(":-"):
+                errors.append(
+                    f"docker-compose.yml reference {raw} for {var} must use explicit :- default"
+                )
+                continue
+            default = rest[2:]
+            if not default:
+                errors.append(
+                    f"docker-compose.yml reference {raw} for {var} has a blank default"
+                )
+                continue
+            defaults.append(default)
+        if not defaults:
+            continue
+        if len(set(defaults)) > 1:
             errors.append(
-                f"conflicting docker-compose.yml defaults for {var}: {sorted(set(matches))}"
+                f"conflicting docker-compose.yml defaults for {var}: {sorted(set(defaults))}"
             )
             continue
-        compose_host_defaults[var] = matches[0]
+        compose_host_defaults[var] = defaults[0]
 
     documented = re.search(
         r"configurable\s+via\s+`STAGING_HOST_DIR`,\s*`STATE_HOST_DIR`,\s*`EXPORT_HOST_DIR`;"
@@ -978,8 +1055,9 @@ def collect_errors(root: Path) -> list[str]:
         check_readme_env_template(
             readme_text, env_vars | compose.variables | set(env_defaults), errors
         )
-        check_properties_against_readme(root, env_defaults, readme_text, errors)
-        check_readme_prose_defaults(env_defaults, readme_text, errors)
+        expected_token_cache = derived_token_cache_default(root, errors)
+        check_properties_against_readme(env_defaults, readme_text, expected_token_cache, errors)
+        check_readme_prose_defaults(env_defaults, readme_text, expected_token_cache, errors)
 
     if compose_text is not None:
         check_compose_defaults(compose.defaults, env_defaults, errors)

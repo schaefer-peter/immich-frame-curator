@@ -138,6 +138,34 @@ test_compose_host_path_default_drift_is_reported() {
   assert_checker_reports "README default for STAGING_HOST_DIR"
 }
 
+test_compose_mount_dropping_host_path_default_is_reported() {
+  local fixture
+  fixture="$(make_fixture compose-host-mount-missing-default)"
+  sed -i 's|"${STAGING_HOST_DIR:-./data/staging}:/staging:ro"|"${STAGING_HOST_DIR}:/staging:ro"|' \
+    "$fixture/docker-compose.yml"
+  run_checker "$fixture"
+  assert_checker_reports 'docker-compose.yml reference ${STAGING_HOST_DIR} for STAGING_HOST_DIR must use explicit :- default'
+}
+
+test_compose_host_path_dash_form_drift_is_reported() {
+  local fixture
+  fixture="$(make_fixture compose-host-dash-form-drift)"
+  python3 - "$fixture/docker-compose.yml" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+old = '- "${STATE_HOST_DIR:-./data/state}:/state"'
+new = '- "${STATE_HOST_DIR-./data/other}:/state"'
+if old not in text:
+    raise SystemExit("test fixture text not found in docker-compose.yml")
+path.write_text(text.replace(old, new, 1))
+PY
+  run_checker "$fixture"
+  assert_checker_reports 'docker-compose.yml reference ${STATE_HOST_DIR-./data/other} for STATE_HOST_DIR must use explicit :- default'
+}
+
 test_readme_host_path_default_drift_is_reported() {
   local fixture
   fixture="$(make_fixture readme-host-drift)"
@@ -183,6 +211,15 @@ test_readme_staging_retention_prose_drift_is_reported() {
   assert_checker_reports "README CURATOR_STAGING_RETENTION prose default"
 }
 
+test_readme_token_cache_prose_drift_is_reported() {
+  local fixture
+  fixture="$(make_fixture readme-token-cache-prose-drift)"
+  sed -i 's|defaults to `/state/sidecar/aura-token.json`|defaults to `/state/sidecar/token.json`|' \
+    "$fixture/README.md"
+  run_checker "$fixture"
+  assert_checker_reports "README token cache prose default"
+}
+
 test_readme_duplicated_env_template_is_detected() {
   local fixture
   fixture="$(make_fixture readme-duplicate-env)"
@@ -210,6 +247,20 @@ test_readme_tilde_fenced_env_template_is_detected() {
 IMMICH_BASE_URL=http://immich.lan:2283
 IMMICH_API_KEY=replace-with-read-only-immich-api-key
 ~~~
+EOF
+  run_checker "$fixture"
+  assert_checker_reports "README appears to duplicate .env template"
+}
+
+test_readme_indented_env_template_is_detected() {
+  local fixture
+  fixture="$(make_fixture readme-indented-duplicate-env)"
+  cat >>"$fixture/README.md" <<'EOF'
+
+## Duplicate environment template
+
+    IMMICH_BASE_URL=http://immich.lan:2283
+    IMMICH_API_KEY=replace-with-read-only-immich-api-key
 EOF
   run_checker "$fixture"
   assert_checker_reports "README appears to duplicate .env template"
@@ -396,16 +447,20 @@ run_test curator_java_default_drift_is_reported test_curator_java_default_drift_
 run_test sidecar_java_default_drift_is_reported test_sidecar_java_default_drift_is_reported
 run_test sidecar_run_settings_constant_drift_is_reported test_sidecar_run_settings_constant_drift_is_reported
 run_test compose_host_path_default_drift_is_reported test_compose_host_path_default_drift_is_reported
+run_test compose_mount_dropping_host_path_default_is_reported test_compose_mount_dropping_host_path_default_is_reported
+run_test compose_host_path_dash_form_drift_is_reported test_compose_host_path_dash_form_drift_is_reported
 run_test readme_host_path_default_drift_is_reported test_readme_host_path_default_drift_is_reported
 run_test readme_wrapper_host_path_prose_drift_is_reported test_readme_wrapper_host_path_prose_drift_is_reported
 run_test readme_excluded_extensions_prose_drift_is_reported test_readme_excluded_extensions_prose_drift_is_reported
 run_test readme_max_attempts_prose_drift_is_reported test_readme_max_attempts_prose_drift_is_reported
 run_test readme_staging_retention_prose_drift_is_reported test_readme_staging_retention_prose_drift_is_reported
+run_test readme_token_cache_prose_drift_is_reported test_readme_token_cache_prose_drift_is_reported
 run_test wrapper_staging_host_fallback_drift_is_reported test_wrapper_staging_host_fallback_drift_is_reported
 run_test token_cache_layout_drift_is_reported test_token_cache_layout_drift_is_reported
 run_test other_java_config_constant_drift_is_reported test_other_java_config_constant_drift_is_reported
 run_test readme_duplicated_env_template_is_detected test_readme_duplicated_env_template_is_detected
 run_test readme_tilde_fenced_env_template_is_detected test_readme_tilde_fenced_env_template_is_detected
+run_test readme_indented_env_template_is_detected test_readme_indented_env_template_is_detected
 run_test readme_single_shell_env_example_is_not_flagged test_readme_single_shell_env_example_is_not_flagged
 run_test documented_curator_dry_run_override_mismatch_is_reported test_documented_curator_dry_run_override_mismatch_is_reported
 run_test compose_read_only_staging_drift_is_reported test_compose_read_only_staging_drift_is_reported
