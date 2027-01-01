@@ -30,8 +30,10 @@ import dev.schaefer.immich.sidecar.ports.UploadOutcome;
 import dev.schaefer.immich.sidecar.ports.UploadPort;
 import dev.schaefer.immich.sidecar.ports.UploadRequest;
 import java.awt.image.BufferedImage;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.PrintStream;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -47,6 +49,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -552,31 +555,17 @@ class SidecarMainTest {
         Path stateDir = tempDir.resolve("state");
         writeFixture(stagingDir, "batch-1", List.of("asset-a"));
         TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("dry-run"));
-        ManifestReader manifestReader = new ManifestReader(objectMapper);
-        JsonSidecarStateStore stateStore = new JsonSidecarStateStore(config.stateDir());
-        FileBatchResultStore resultStore = new FileBatchResultStore(config.stateDir());
-        SidecarService service = new SidecarService(
-                manifestReader,
-                stateStore,
-                resultStore,
-                Clock.fixed(NOW, ZoneOffset.UTC),
-                new SidecarRunSettings(0, 3, List.of(0L, 0L, 0L), 1.0),
-                millis -> { });
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        ByteArrayOutputStream err = new ByteArrayOutputStream();
-        SidecarMain main = new SidecarMain(
+
+        RunResult run = runMain(
                 config,
-                service,
                 new UploadPortFactory(),
-                new PrintStream(out, true, StandardCharsets.UTF_8),
-                new PrintStream(err, true, StandardCharsets.UTF_8));
+                new ManifestReader(objectMapper),
+                "--unexpected",
+                "value");
 
-        int exitCode = main.run("--unexpected", "value");
-
-        assertEquals(1, exitCode);
-        String error = err.toString(StandardCharsets.UTF_8);
-        assertTrue(error.contains("Unknown argument: --unexpected value"), error);
-        assertTrue(error.contains("Usage: aura-sync-sidecar"), error);
+        assertEquals(1, run.exitCode());
+        assertTrue(run.err().contains("Unknown argument: --unexpected value"), run.err());
+        assertTrue(run.err().contains("Usage: aura-sync-sidecar"), run.err());
         assertFalse(Files.exists(stateDir.resolve("sidecar/run.lock")));
     }
 
@@ -705,6 +694,42 @@ class SidecarMainTest {
         }
     }
 
+    @Test
+    void crossProcessHeldRunLockIsRejectedWithoutMutatingStateOrResults() throws Exception {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        writeFixture(stagingDir, "batch-1", List.of("asset-a"));
+        TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("dry-run"));
+        Path lockFile = stateDir.resolve("sidecar/run.lock");
+        Files.createDirectories(lockFile.getParent());
+        String javaExecutable = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        Process holder = new ProcessBuilder(
+                        javaExecutable,
+                        "-cp",
+                        System.getProperty("java.class.path"),
+                        SidecarRunLockHolder.class.getName(),
+                        lockFile.toString())
+                .redirectErrorStream(true)
+                .start();
+        try {
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(holder.getInputStream(), StandardCharsets.UTF_8));
+            assertEquals("LOCKED", reader.readLine());
+            RunResult blocked = runMain(config, new UploadPortFactory());
+            assertEquals(1, blocked.exitCode(), blocked.err());
+            assertTrue(blocked.err().contains("Another sidecar run is already in progress"), blocked.err());
+            assertFalse(Files.exists(stateDir.resolve("sidecar/state.json")));
+            assertFalse(Files.exists(stateDir.resolve("results/batch-1.json")));
+        } finally {
+            holder.getOutputStream().close();
+            holder.destroy();
+            if (!holder.waitFor(5, TimeUnit.SECONDS)) {
+                holder.destroyForcibly();
+                holder.waitFor(5, TimeUnit.SECONDS);
+            }
+        }
+    }
+
     private void assertFatalRejection(Path stagingDir, Path stateDir, String expectedError) {
         TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("dry-run"));
 
@@ -763,6 +788,14 @@ class SidecarMainTest {
 
     private RunResult runMain(
             SidecarConfig config, UploadPortFactory factory, ManifestReader manifestReader) {
+        return runMain(config, factory, manifestReader, new String[0]);
+    }
+
+    private RunResult runMain(
+            SidecarConfig config,
+            UploadPortFactory factory,
+            ManifestReader manifestReader,
+            String... args) {
         JsonSidecarStateStore stateStore = new JsonSidecarStateStore(config.stateDir());
         FileBatchResultStore resultStore = new FileBatchResultStore(config.stateDir());
         SidecarService service = new SidecarService(
@@ -781,7 +814,7 @@ class SidecarMainTest {
                 new PrintStream(out, true, StandardCharsets.UTF_8),
                 new PrintStream(err, true, StandardCharsets.UTF_8));
 
-        int exitCode = main.run();
+        int exitCode = main.run(args);
 
         return new RunResult(
                 exitCode,

@@ -38,6 +38,14 @@ public record UploadOutcome(
         return new UploadOutcome(ItemStatus.FAILED, null, error, 1, false);
     }
 
+    public static UploadOutcome failedWithSinkAssetId(
+            String sinkAssetId, String error, int attempts, boolean retryable) {
+        if (sinkAssetId == null || sinkAssetId.isBlank()) {
+            throw new IllegalArgumentException("Failed upload outcome sink asset ID must not be blank");
+        }
+        return new UploadOutcome(ItemStatus.FAILED, sinkAssetId, error, attempts, retryable);
+    }
+
     public static UploadOutcome retryableFailure(String error, int attempts) {
         return new UploadOutcome(ItemStatus.FAILED, null, error, attempts, true);
     }

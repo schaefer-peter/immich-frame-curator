@@ -15,6 +15,7 @@ import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3UploadRequest;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3UploadResult;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3Uploader;
 import dev.schaefer.immich.manifest.AtomicFiles;
+import dev.schaefer.immich.sidecar.config.SecretRedactor;
 import dev.schaefer.immich.sidecar.domain.ErrorMessages;
 import dev.schaefer.immich.sidecar.domain.PreparedImage;
 import dev.schaefer.immich.sidecar.domain.PresentationMode;
@@ -37,6 +38,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -45,6 +47,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
@@ -64,11 +67,13 @@ public final class AuraApiUploadAdapter implements UploadPort {
     private static final String DEFAULT_USER_AGENT = "AuraFrames/1.0 com.pushd.client";
     private static final String DATA_UTI_JPEG = "public.jpeg";
     private static final String JPEG_FILE_EXTENSION = ".jpg";
+    /**
+     * Spike T4 observed requests sent with microsecond precision ({@code ...000000Z}) for both
+     * {@code batch_update} and {@code update_taken_at_date}; the server returns millisecond
+     * precision ({@code ...000Z}) but accepts the microsecond request format.
+     */
     private static final DateTimeFormatter TAKEN_AT_FORMAT = DateTimeFormatter
             .ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'", Locale.ROOT)
-            .withZone(ZoneOffset.UTC);
-    private static final DateTimeFormatter UPDATE_TAKEN_AT_FORMAT = DateTimeFormatter
-            .ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT)
             .withZone(ZoneOffset.UTC);
 
     private final AuraApiConfig config;
@@ -113,8 +118,21 @@ public final class AuraApiUploadAdapter implements UploadPort {
             if (outcome.status() != ItemStatus.FAILED
                     && outcome.sinkAssetId() != null
                     && !outcome.sinkAssetId().isBlank()) {
-                updateTakenAt(session, outcome.sinkAssetId(), capturedAt);
-                applyPresentation(session, outcome.sinkAssetId(), request.localIdentifier(), image);
+                try {
+                    // Re-upload alone does not update taken_at (spike T5/D2), so always call
+                    // update_taken_at_date after batch_update even when the asset is new.
+                    updateTakenAt(session, outcome.sinkAssetId(), capturedAt);
+                    applyPresentation(
+                            session, outcome.sinkAssetId(), request.localIdentifier(), image);
+                } catch (RuntimeException failure) {
+                    // batch_update already created the sink asset; keep its ID so callers can
+                    // track and later clean it up even though the item attempt failed.
+                    return UploadOutcome.failedWithSinkAssetId(
+                            outcome.sinkAssetId(),
+                            sanitize(ErrorMessages.message(failure)),
+                            1,
+                            failure instanceof AuraApiException apiFailure && apiFailure.retryable());
+                }
             }
             return outcome;
         } catch (RuntimeException failure) {
@@ -130,11 +148,11 @@ public final class AuraApiUploadAdapter implements UploadPort {
     public CleanupOutcome cleanup(CleanupRequest request) {
         Objects.requireNonNull(request, "request");
         List<CleanupAsset> targets = request.assets().stream()
-                .filter(asset -> asset != null && asset.sinkAssetId() != null && !asset.sinkAssetId().isBlank())
-                .sorted((left, right) -> left.sinkAssetId().compareTo(right.sinkAssetId()))
+                .sorted(Comparator.comparing(CleanupAsset::sinkAssetId))
                 .toList();
-        Set<String> sinkAssetIds = targets.stream().map(CleanupAsset::sinkAssetId).collect(
-                java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+        Set<String> sinkAssetIds = targets.stream()
+                .map(CleanupAsset::sinkAssetId)
+                .collect(Collectors.toCollection(LinkedHashSet::new));
         if (targets.isEmpty()) {
             return CleanupOutcome.success(Set.of());
         }
@@ -181,14 +199,8 @@ public final class AuraApiUploadAdapter implements UploadPort {
     }
 
     private void removeAsset(Session session, CleanupAsset target) {
-        String localIdentifier = target.localIdentifier();
-        if (localIdentifier == null || localIdentifier.isBlank()) {
-            throw new AuraApiException(
-                    "Aura remove_asset requires a local_identifier for sink asset "
-                            + target.sinkAssetId());
-        }
         Map<String, Object> asset = new LinkedHashMap<>();
-        asset.put("asset_local_identifier", localIdentifier);
+        asset.put("asset_local_identifier", target.localIdentifier());
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("assets", List.of(asset));
         String path = "/frames/" + encodePathSegment(config.frameId()) + "/remove_asset.json";
@@ -392,7 +404,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
     private void updateTakenAt(Session session, String sinkAssetId, Instant capturedAt) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("id", sinkAssetId);
-        body.put("taken_at", UPDATE_TAKEN_AT_FORMAT.format(capturedAt));
+        body.put("taken_at", TAKEN_AT_FORMAT.format(capturedAt));
         body.put("taken_at_granularity", null);
         AuraHttpResponse response = send(session, "POST", "/assets/update_taken_at_date.json", toJson(body));
         JsonNode root = requireJsonSuccess(response, "Aura update_taken_at_date");
@@ -408,9 +420,15 @@ public final class AuraApiUploadAdapter implements UploadPort {
             String sinkAssetId,
             String localIdentifier,
             PreparedImage image) {
-        PresentationMode mode = isLandscape(image)
+        boolean landscape = isLandscape(image);
+        PresentationMode mode = landscape
                 ? config.landscapePresentation()
                 : config.portraitPresentation();
+        if (landscape && mode == PresentationMode.CROP) {
+            // Spike D5: landscape photos already display cropped by the frame's default; rely on
+            // that default instead of sending an unverified centered crop rect.
+            return;
+        }
         String rect = mode == PresentationMode.CROP
                 ? AuraCropGeometry.centeredCropRect(
                         image.width(), image.height(), AuraCropGeometry.ASPEN_FRAME_ASPECT_RATIO)
@@ -592,23 +610,14 @@ public final class AuraApiUploadAdapter implements UploadPort {
         if (message == null || message.isBlank()) {
             return "Aura API upload failed";
         }
-        String sanitized = message;
-        for (String secret : List.of(
-                valueOrEmpty(config.authToken()),
-                valueOrEmpty(config.password()),
-                valueOrEmpty(config.email()),
-                valueOrEmpty(config.userId()),
-                valueOrEmpty(activeSessionAuthToken),
-                valueOrEmpty(activeSessionUserId))) {
-            if (!secret.isEmpty()) {
-                sanitized = sanitized.replace(secret, "***REDACTED***");
-            }
-        }
-        return sanitized;
-    }
-
-    private static String valueOrEmpty(String value) {
-        return value == null ? "" : value;
+        return SecretRedactor.of(
+                        config.authToken(),
+                        config.password(),
+                        config.email(),
+                        config.userId(),
+                        activeSessionAuthToken,
+                        activeSessionUserId)
+                .redact(message);
     }
 
     private static final class Session {

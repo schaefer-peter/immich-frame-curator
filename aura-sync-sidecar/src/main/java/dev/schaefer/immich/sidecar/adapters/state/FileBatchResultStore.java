@@ -3,6 +3,7 @@ package dev.schaefer.immich.sidecar.adapters.state;
 import dev.schaefer.immich.manifest.BatchResult;
 import dev.schaefer.immich.manifest.BatchResultFiles;
 import dev.schaefer.immich.sidecar.config.SidecarConfig;
+import dev.schaefer.immich.sidecar.config.SidecarStateLayout;
 import dev.schaefer.immich.sidecar.ports.BatchResultStore;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -14,8 +15,6 @@ import tools.jackson.databind.ObjectMapper;
 @ApplicationScoped
 public class FileBatchResultStore implements BatchResultStore {
 
-    private static final String RESULTS_DIRECTORY = "results";
-
     private final Path resultsDirectory;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -25,10 +24,7 @@ public class FileBatchResultStore implements BatchResultStore {
     }
 
     public FileBatchResultStore(Path stateDir) {
-        Path normalized = Objects.requireNonNull(stateDir, "stateDir")
-                .toAbsolutePath()
-                .normalize();
-        this.resultsDirectory = normalized.resolve(RESULTS_DIRECTORY);
+        this.resultsDirectory = SidecarStateLayout.resultsDirectory(stateDir);
     }
 
     @Override

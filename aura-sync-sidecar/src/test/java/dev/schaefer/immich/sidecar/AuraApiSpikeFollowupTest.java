@@ -1,52 +1,35 @@
 package dev.schaefer.immich.sidecar;
 
+import static dev.schaefer.immich.sidecar.AuraApiTestSupport.LOCAL_IDENTIFIER;
+import static dev.schaefer.immich.sidecar.AuraApiTestSupport.json;
+import static dev.schaefer.immich.sidecar.AuraApiTestSupport.tokenConfig;
+import static dev.schaefer.immich.sidecar.AuraApiTestSupport.uploadRequest;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import dev.schaefer.immich.manifest.CleanupPolicy;
 import dev.schaefer.immich.manifest.ItemStatus;
-import dev.schaefer.immich.manifest.Manifest;
-import dev.schaefer.immich.manifest.ManifestItem;
-import dev.schaefer.immich.manifest.ManifestWindow;
+import dev.schaefer.immich.sidecar.AuraApiTestSupport.FakeAuraHttpClient;
+import dev.schaefer.immich.sidecar.AuraApiTestSupport.FakeS3Uploader;
 import dev.schaefer.immich.sidecar.adapters.upload.AuraApiUploadAdapter;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraApiConfig;
-import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraHttpClient;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraHttpRequest;
-import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraHttpResponse;
-import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3UploadRequest;
-import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3UploadResult;
-import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3Uploader;
-import dev.schaefer.immich.sidecar.domain.LocalIdentifiers;
-import dev.schaefer.immich.sidecar.domain.PreparedImage;
 import dev.schaefer.immich.sidecar.ports.CleanupAsset;
 import dev.schaefer.immich.sidecar.ports.CleanupOutcome;
 import dev.schaefer.immich.sidecar.ports.CleanupRequest;
 import dev.schaefer.immich.sidecar.ports.UploadOutcome;
-import dev.schaefer.immich.sidecar.ports.UploadRequest;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Instant;
-import java.time.LocalDate;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
-import java.util.function.Function;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 class AuraApiSpikeFollowupTest {
-
-    private static final Instant GENERATED_AT = Instant.parse("2026-12-22T11:00:00Z");
-    private static final Instant CAPTURED_AT = Instant.parse("2019-07-04T12:00:00Z");
-    private static final LocalDate CAPTURE_DATE = LocalDate.of(2019, 7, 4);
-    private static final byte[] IMAGE_BYTES = "hello".getBytes(StandardCharsets.UTF_8);
-    private static final String LOCAL_IDENTIFIER = "4184a2ea-a1fe-5eff-8ef7-e6df58de79bf";
 
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -55,7 +38,7 @@ class AuraApiSpikeFollowupTest {
 
     @Test
     void cleanupRemovesOnlyRequestedAssetsThroughRemoveAssetEndpointWithAuthHeaders() {
-        AuraApiConfig config = tokenConfig();
+        AuraApiConfig config = tokenConfig(tempDir.resolve("aura-token.json"));
         List<String> attemptedLocalIdentifiers = new ArrayList<>();
         FakeAuraHttpClient httpClient = new FakeAuraHttpClient(request -> {
             String path = request.uri().getPath();
@@ -63,14 +46,9 @@ class AuraApiSpikeFollowupTest {
                 return json(200, "{\"frames\":[{\"id\":\"frame-1\"}]}");
             }
             if (path.equals("/v5/frames/frame-1/remove_asset.json")) {
-                try {
-                    JsonNode body = objectMapper.readTree(request.body());
-                    assertTrue(body.at("/assets/0/asset_id").isMissingNode());
-                    attemptedLocalIdentifiers.add(
-                            body.at("/assets/0/asset_local_identifier").asString());
-                } catch (RuntimeException failure) {
-                    throw failure;
-                }
+                JsonNode body = objectMapper.readTree(request.body());
+                assertTrue(body.at("/assets/0/asset_id").isMissingNode());
+                attemptedLocalIdentifiers.add(body.at("/assets/0/asset_local_identifier").asString());
                 return json(200, "{\"number_failed\":0}");
             }
             throw new AssertionError("Unexpected request: " + request.method() + " " + request.uri());
@@ -105,7 +83,7 @@ class AuraApiSpikeFollowupTest {
 
     @Test
     void cleanupWithNoTrackedIdsDoesNotCallApi() {
-        AuraApiConfig config = tokenConfig();
+        AuraApiConfig config = tokenConfig(tempDir.resolve("aura-token.json"));
         FakeAuraHttpClient httpClient = new FakeAuraHttpClient(
                 request -> {
                     throw new AssertionError("HTTP must not be called for empty cleanup");
@@ -122,7 +100,7 @@ class AuraApiSpikeFollowupTest {
 
     @Test
     void cleanupFailureReportsFailedIdsAndRetainsErrorWithoutSecretLeak() {
-        AuraApiConfig config = tokenConfig();
+        AuraApiConfig config = tokenConfig(tempDir.resolve("aura-token.json"));
         FakeAuraHttpClient httpClient = new FakeAuraHttpClient(request -> {
             String path = request.uri().getPath();
             if (path.equals("/v5/frames.json")) {
@@ -151,7 +129,7 @@ class AuraApiSpikeFollowupTest {
 
     @Test
     void cleanup401FailsClearlyWithoutRetryLoop() {
-        AuraApiConfig config = tokenConfig();
+        AuraApiConfig config = tokenConfig(tempDir.resolve("aura-token.json"));
         FakeAuraHttpClient httpClient = new FakeAuraHttpClient(request -> {
             String path = request.uri().getPath();
             if (path.equals("/v5/frames.json")) {
@@ -174,7 +152,7 @@ class AuraApiSpikeFollowupTest {
 
     @Test
     void updateTakenAtDateFailureIsClassifiedAndStopsBeforeCrop() {
-        AuraApiConfig config = tokenConfig();
+        AuraApiConfig config = tokenConfig(tempDir.resolve("aura-token.json"));
         for (int status : List.of(429, 500, 503)) {
             FakeAuraHttpClient httpClient = new FakeAuraHttpClient(request -> switch (request.uri().getPath()) {
                 case "/v5/frames.json" -> json(200, "{\"frames\":[{\"id\":\"frame-1\"}]}");
@@ -194,7 +172,7 @@ class AuraApiSpikeFollowupTest {
             UploadOutcome outcome = adapter.upload(uploadRequest());
 
             assertEquals(ItemStatus.FAILED, outcome.status(), "HTTP " + status);
-            assertNull(outcome.sinkAssetId());
+            assertEquals("sink-123", outcome.sinkAssetId(), "HTTP " + status);
             assertTrue(outcome.retryable(), "HTTP " + status);
             assertTrue(outcome.error().contains("update_taken_at_date"), outcome.error());
             assertFalse(outcome.error().contains("token-secret"), outcome.error());
@@ -219,6 +197,7 @@ class AuraApiSpikeFollowupTest {
             UploadOutcome outcome = adapter.upload(uploadRequest());
 
             assertEquals(ItemStatus.FAILED, outcome.status(), "HTTP " + status);
+            assertEquals("sink-123", outcome.sinkAssetId(), "HTTP " + status);
             assertFalse(outcome.retryable(), "HTTP " + status);
             assertEquals(4, httpClient.requests.size());
         }
@@ -226,7 +205,7 @@ class AuraApiSpikeFollowupTest {
 
     @Test
     void updateTakenAtDateRequiresAssetWrapperInSuccessfulResponse() {
-        AuraApiConfig config = tokenConfig();
+        AuraApiConfig config = tokenConfig(tempDir.resolve("aura-token.json"));
         for (String body : List.of(
                 "{\"analytics_optout\":false}",
                 "{\"asset\":null,\"analytics_optout\":false}",
@@ -249,7 +228,7 @@ class AuraApiSpikeFollowupTest {
 
             assertEquals(ItemStatus.FAILED, outcome.status(), body);
             assertFalse(outcome.retryable(), body);
-            assertNull(outcome.sinkAssetId());
+            assertEquals("sink-123", outcome.sinkAssetId(), body);
             assertTrue(outcome.error().contains("update_taken_at_date")
                     || outcome.error().contains("date rejected"), outcome.error());
             assertEquals(4, httpClient.requests.size());
@@ -258,7 +237,7 @@ class AuraApiSpikeFollowupTest {
 
     @Test
     void reuploadWithChangedCaptureDateCallsUpdateTakenAtWithCurrentManifestDate() {
-        AuraApiConfig config = tokenConfig();
+        AuraApiConfig config = tokenConfig(tempDir.resolve("aura-token.json"));
         List<JsonNode> updateBodies = new ArrayList<>();
         FakeAuraHttpClient httpClient = new FakeAuraHttpClient(request -> {
             String path = request.uri().getPath();
@@ -294,109 +273,8 @@ class AuraApiSpikeFollowupTest {
 
         assertEquals(2, updateBodies.size());
         assertEquals("sink-123", updateBodies.get(0).get("id").asString());
-        assertEquals("2019-07-04T12:00:00.000Z", updateBodies.get(0).get("taken_at").asString());
+        assertEquals("2019-07-04T12:00:00.000000Z", updateBodies.get(0).get("taken_at").asString());
         assertEquals("sink-123", updateBodies.get(1).get("id").asString());
-        assertEquals("2021-05-06T07:08:09.000Z", updateBodies.get(1).get("taken_at").asString());
-    }
-
-    @Test
-    void cleanupRequiresLocalIdentifierForEachTarget() {
-        AuraApiConfig config = tokenConfig();
-        FakeAuraHttpClient httpClient = new FakeAuraHttpClient(request -> {
-            if (request.uri().getPath().equals("/v5/frames.json")) {
-                return json(200, "{\"frames\":[{\"id\":\"frame-1\"}]}");
-            }
-            throw new AssertionError("Unexpected request: " + request.method() + " " + request.uri());
-        });
-        AuraApiUploadAdapter adapter = new AuraApiUploadAdapter(config, httpClient, new FakeS3Uploader());
-
-        CleanupOutcome outcome = adapter.cleanup(new CleanupRequest(
-                "aura", List.of(new CleanupAsset("sink-1", null))));
-
-        assertFalse(outcome.success());
-        assertTrue(outcome.removedSinkAssetIds().isEmpty());
-        assertEquals(Set.of("sink-1"), outcome.failedSinkAssetIds());
-        assertTrue(outcome.error().contains("local_identifier"), outcome.error());
-        assertEquals(1, httpClient.requests.size());
-    }
-
-
-    private UploadRequest uploadRequest() {
-        return uploadRequest(1600, 1200, CAPTURED_AT);
-    }
-
-    private UploadRequest uploadRequest(int width, int height, Instant capturedAt) {
-        ManifestItem item = new ManifestItem(
-                "asset-a",
-                "asset-a.jpg",
-                "batches/batch-1/asset-a.jpg",
-                "sha",
-                capturedAt,
-                CAPTURE_DATE,
-                width,
-                height);
-        Manifest manifest = new Manifest(
-                Manifest.CURRENT_SCHEMA_VERSION,
-                "batch-1",
-                GENERATED_AT,
-                Manifest.SINK_ID,
-                false,
-                new ManifestWindow(LocalDate.of(2026, 12, 22), 14, 14),
-                CleanupPolicy.REPLACE_TRACKED,
-                List.of(item));
-        return new UploadRequest(
-                manifest,
-                item,
-                LocalIdentifiers.forAsset("aura", "asset-a"),
-                new PreparedImage(IMAGE_BYTES, "image/jpeg", width, height));
-    }
-
-    private AuraApiConfig tokenConfig() {
-        return new AuraApiConfig(
-                "https://api.pushd.com/v5",
-                "frame-1",
-                Set.of("frame-1"),
-                "user-1",
-                "token-secret",
-                false,
-                null,
-                null,
-                tempDir.resolve("aura-token.json"),
-                "us-east-1",
-                "us-east-1:b92826c0-8274-43db-abff-136977c13598",
-                "images.senseapp.co");
-    }
-
-    private static AuraHttpResponse json(int status, String body) {
-        Map<String, String> headers = new LinkedHashMap<>();
-        headers.put("content-type", "application/json");
-        return new AuraHttpResponse(status, body, headers);
-    }
-
-    private static final class FakeAuraHttpClient implements AuraHttpClient {
-
-        private final java.util.List<AuraHttpRequest> requests = new ArrayList<>();
-        private final Function<AuraHttpRequest, AuraHttpResponse> handler;
-
-        private FakeAuraHttpClient(Function<AuraHttpRequest, AuraHttpResponse> handler) {
-            this.handler = handler;
-        }
-
-        @Override
-        public AuraHttpResponse send(AuraHttpRequest request) {
-            requests.add(request);
-            return handler.apply(request);
-        }
-    }
-
-    private static final class FakeS3Uploader implements AuraS3Uploader {
-
-        private final java.util.List<AuraS3UploadRequest> requests = new ArrayList<>();
-
-        @Override
-        public AuraS3UploadResult upload(AuraS3UploadRequest request) {
-            requests.add(request);
-            return new AuraS3UploadResult(request.key(), "\"etag\"");
-        }
+        assertEquals("2021-05-06T07:08:09.000000Z", updateBodies.get(1).get("taken_at").asString());
     }
 }

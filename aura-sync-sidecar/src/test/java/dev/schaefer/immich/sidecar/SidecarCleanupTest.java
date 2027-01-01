@@ -61,7 +61,7 @@ class SidecarCleanupTest {
                 assetId -> UploadOutcome.uploaded("sink-" + assetId.substring("asset-".length())),
                 request -> {
                     cleanupRequests.add(request);
-                    return CleanupOutcome.success(request.sinkAssetIds());
+                    return CleanupOutcome.success(sinkIds(request));
                 });
         SidecarRunSettings settings = new SidecarRunSettings(
                 0, 1, List.of(), 1.0);
@@ -74,7 +74,7 @@ class SidecarCleanupTest {
         assertEquals(CleanupStatus.SUCCEEDED, run.result().cleanupStatus());
         assertEquals(1, cleanupRequests.size());
         assertEquals("aura", cleanupRequests.get(0).sinkId());
-        assertEquals(Set.of("sink-old-1", "sink-old-2"), cleanupRequests.get(0).sinkAssetIds());
+        assertEquals(Set.of("sink-old-1", "sink-old-2"), sinkIds(cleanupRequests.get(0)));
         assertEquals(
                 List.of(
                         new CleanupAsset("sink-old-1", "local-asset-old-1"),
@@ -101,7 +101,7 @@ class SidecarCleanupTest {
                         : UploadOutcome.failed("permanent failure"),
                 request -> {
                     cleanupRequests.add(request);
-                    return CleanupOutcome.success(request.sinkAssetIds());
+                    return CleanupOutcome.success(sinkIds(request));
                 });
         SidecarRunSettings defaults = SidecarRunSettings.defaults();
 
@@ -133,7 +133,7 @@ class SidecarCleanupTest {
                         : UploadOutcome.failed("permanent failure"),
                 request -> {
                     partialCleanupRequests.add(request);
-                    return CleanupOutcome.success(request.sinkAssetIds());
+                    return CleanupOutcome.success(sinkIds(request));
                 });
         SidecarRunResult partialRun = SidecarTestSupport.service(stateDir, settings, new ArrayList<>())
                 .run(stagingDir, partialPort);
@@ -146,7 +146,7 @@ class SidecarCleanupTest {
                 assetId -> UploadOutcome.uploaded("sink-" + assetId.substring("asset-".length())),
                 request -> {
                     fullCleanupRequests.add(request);
-                    return CleanupOutcome.success(request.sinkAssetIds());
+                    return CleanupOutcome.success(sinkIds(request));
                 });
         SidecarRunResult fullRun = SidecarTestSupport.service(stateDir, settings, new ArrayList<>())
                 .run(stagingDir, fullPort);
@@ -175,7 +175,7 @@ class SidecarCleanupTest {
                         : UploadOutcome.failed("permanent failure"),
                 request -> {
                     cleanupRequests.add(request);
-                    return CleanupOutcome.success(request.sinkAssetIds());
+                    return CleanupOutcome.success(sinkIds(request));
                 });
         SidecarRunSettings settings = new SidecarRunSettings(0, 1, List.of(), 0.5);
 
@@ -187,7 +187,7 @@ class SidecarCleanupTest {
         assertEquals(ItemStatus.UPLOADED, run.result().items().get(0).status());
         assertEquals(ItemStatus.FAILED, run.result().items().get(1).status());
         assertEquals(1, cleanupRequests.size());
-        assertEquals(Set.of("sink-old"), cleanupRequests.get(0).sinkAssetIds());
+        assertEquals(Set.of("sink-old"), sinkIds(cleanupRequests.get(0)));
         SidecarState state = new JsonSidecarStateStore(stateDir).load();
         assertEquals(List.of("sink-a"), state.trackedAssets().stream()
                 .map(TrackedAsset::sinkAssetId)
@@ -209,7 +209,7 @@ class SidecarCleanupTest {
                         : UploadOutcome.failed("permanent failure"),
                 request -> {
                     cleanupRequests.add(request);
-                    return CleanupOutcome.success(request.sinkAssetIds());
+                    return CleanupOutcome.success(sinkIds(request));
                 });
         SidecarRunSettings settings = new SidecarRunSettings(0, 1, List.of(), 0.75);
 
@@ -240,7 +240,7 @@ class SidecarCleanupTest {
                 assetId -> UploadOutcome.uploaded("sink-a"),
                 request -> {
                     cleanupRequests.add(request);
-                    return CleanupOutcome.success(request.sinkAssetIds());
+                    return CleanupOutcome.success(sinkIds(request));
                 });
         SidecarRunSettings settings = new SidecarRunSettings(0, 1, List.of(), 1.0);
 
@@ -314,7 +314,7 @@ class SidecarCleanupTest {
                 },
                 request -> {
                     retryCleanupRequests.add(request);
-                    return CleanupOutcome.success(request.sinkAssetIds());
+                    return CleanupOutcome.success(sinkIds(request));
                 });
         SidecarRunResult retryRun = SidecarTestSupport.service(stateDir, settings, new ArrayList<>())
                 .run(stagingDir, retryPort);
@@ -408,7 +408,7 @@ class SidecarCleanupTest {
                 assetId -> UploadOutcome.uploaded("sink-" + assetId),
                 request -> {
                     cleanupRequests.add(request);
-                    return CleanupOutcome.success(request.sinkAssetIds());
+                    return CleanupOutcome.success(sinkIds(request));
                 });
         SidecarService service = new SidecarService(
                 emptyReader,
@@ -453,5 +453,11 @@ class SidecarCleanupTest {
                 return cleanupHandler.apply(request);
             }
         };
+    }
+
+    private static Set<String> sinkIds(CleanupRequest request) {
+        return request.assets().stream()
+                .map(CleanupAsset::sinkAssetId)
+                .collect(java.util.stream.Collectors.toCollection(java.util.LinkedHashSet::new));
     }
 }

@@ -5,7 +5,9 @@ import dev.schaefer.immich.manifest.ItemStatus;
 import dev.schaefer.immich.sidecar.adapters.upload.UploadPortFactory;
 import dev.schaefer.immich.sidecar.application.SidecarRunResult;
 import dev.schaefer.immich.sidecar.application.SidecarService;
+import dev.schaefer.immich.sidecar.config.SecretRedactor;
 import dev.schaefer.immich.sidecar.config.SidecarConfig;
+import dev.schaefer.immich.sidecar.config.SidecarStateLayout;
 import dev.schaefer.immich.sidecar.ports.UploadPort;
 import io.quarkus.runtime.QuarkusApplication;
 import io.quarkus.runtime.annotations.QuarkusMain;
@@ -20,12 +22,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.IdentityHashMap;
-import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.Set;
 
 @QuarkusMain
@@ -33,9 +31,6 @@ public class SidecarMain implements QuarkusApplication {
 
     private static final String USAGE =
             "Usage: aura-sync-sidecar (configure SIDECAR_STAGING_DIR, SIDECAR_STATE_DIR and SIDECAR_ADAPTER)";
-    private static final String REDACTED = "***REDACTED***";
-    private static final String RUN_LOCK_DIRECTORY = "sidecar";
-    private static final String RUN_LOCK_FILE = "run.lock";
     private static final int MAX_CAUSE_DEPTH = 10;
 
     private final SidecarConfig config;
@@ -72,41 +67,43 @@ public class SidecarMain implements QuarkusApplication {
             err.println(USAGE);
             return SidecarRunResult.EXIT_FATAL;
         }
-        List<String> secrets = collectSecrets();
+        SecretRedactor redactor = SecretRedactor.fromConfig(config);
         RunLock runLock;
         try {
             runLock = acquireRunLock();
         } catch (RuntimeException failure) {
-            err.println("Sidecar lock error: " + formatFailure(failure, secrets));
-            return SidecarRunResult.EXIT_FATAL;
+            return fail("Sidecar lock error", failure, redactor);
         }
         try {
             UploadPort uploadPort;
             try {
                 uploadPort = uploadPortFactory.create(config.adapter());
             } catch (RuntimeException failure) {
-                err.println("Sidecar configuration error: " + formatFailure(failure, secrets));
-                return SidecarRunResult.EXIT_FATAL;
+                return fail("Sidecar configuration error", failure, redactor);
             }
             try {
                 SidecarRunResult runResult = sidecarService.run(config.stagingDir(), uploadPort);
                 printSummary(uploadPort.adapterName(), runResult);
                 return runResult.exitCode();
             } catch (RuntimeException failure) {
-                err.println("Sidecar run failed: " + formatFailure(failure, secrets));
-                return SidecarRunResult.EXIT_FATAL;
+                return fail("Sidecar run failed", failure, redactor);
             }
         } finally {
             runLock.close();
         }
     }
 
+    private int fail(String context, Throwable failure, SecretRedactor redactor) {
+        err.println(context + ": " + formatFailure(failure, redactor));
+        return SidecarRunResult.EXIT_FATAL;
+    }
+
     private RunLock acquireRunLock() {
-        Path lockDir = config.stateDir().toAbsolutePath().normalize().resolve(RUN_LOCK_DIRECTORY);
-        Path lockFile = lockDir.resolve(RUN_LOCK_FILE);
+        Path lockFile = SidecarStateLayout.runLockFile(config.stateDir());
+        FileChannel channel = null;
         try {
-            Files.createDirectories(lockDir);
-            FileChannel channel = FileChannel.open(
+            Files.createDirectories(SidecarStateLayout.sidecarDirectory(config.stateDir()));
+            channel = FileChannel.open(
                     lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
             FileLock lock;
             try {
@@ -115,55 +112,27 @@ public class SidecarMain implements QuarkusApplication {
                 lock = null;
             }
             if (lock == null) {
-                channel.close();
                 throw new IllegalStateException(
                         "Another sidecar run is already in progress (lock held: " + lockFile + ")");
             }
-            return new RunLock(channel, lock);
+            RunLock runLock = new RunLock(channel, lock);
+            channel = null;
+            return runLock;
         } catch (IOException failure) {
             throw new UncheckedIOException(
                     "Failed to acquire sidecar run lock " + lockFile, failure);
-        }
-    }
-
-    private List<String> collectSecrets() {
-        Set<String> secrets = new LinkedHashSet<>();
-        addSecret(secrets, System.getenv("AURA_AUTH_TOKEN"));
-        addSecret(secrets, System.getenv("AURA_PASSWORD"));
-        addSecret(secrets, System.getenv("AURA_EMAIL"));
-        addSecret(secrets, System.getenv("AURA_USER_ID"));
-        try {
-            SidecarConfig.Aura aura = config.aura();
-            if (aura != null) {
-                addSecret(secrets, aura.authToken());
-                addSecret(secrets, aura.userId());
-                SidecarConfig.Aura.Login login = aura.login();
-                if (login != null) {
-                    addSecret(secrets, login.password());
-                    addSecret(secrets, login.email());
+        } finally {
+            if (channel != null) {
+                try {
+                    channel.close();
+                } catch (IOException ignored) {
+                    // Best effort cleanup on failed lock acquisition.
                 }
             }
-        } catch (RuntimeException ignored) {
-            // Best effort redaction if configuration itself is partially invalid.
-        }
-        return secrets.stream()
-                .sorted(Comparator.comparingInt(String::length).reversed())
-                .toList();
-    }
-
-    private static void addSecret(Set<String> secrets, Optional<String> value) {
-        if (value != null) {
-            addSecret(secrets, value.orElse(null));
         }
     }
 
-    private static void addSecret(Set<String> secrets, String value) {
-        if (value != null && !value.isBlank()) {
-            secrets.add(value);
-        }
-    }
-
-    private static String formatFailure(Throwable failure, List<String> secrets) {
+    private static String formatFailure(Throwable failure, SecretRedactor redactor) {
         StringBuilder builder = new StringBuilder();
         Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         Throwable current = failure;
@@ -180,11 +149,7 @@ public class SidecarMain implements QuarkusApplication {
             current = current.getCause();
             depth++;
         }
-        String formatted = builder.toString();
-        for (String secret : secrets) {
-            formatted = formatted.replace(secret, REDACTED);
-        }
-        return formatted;
+        return redactor.redact(builder.toString());
     }
 
     private void printSummary(String adapterName, SidecarRunResult runResult) {

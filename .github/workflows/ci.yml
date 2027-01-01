@@ -116,7 +116,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
 
       - name: Check shell scripts
-        run: bash -n scripts/run-curation.sh scripts/test-run-curation.sh scripts/verify-e2e.sh
+        run: bash -n scripts/run-curation.sh scripts/test-run-curation.sh scripts/verify-e2e.sh scripts/resolve-source-revision.sh
 
       - name: Run cron wrapper tests
         run: bash scripts/test-run-curation.sh
