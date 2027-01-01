@@ -254,7 +254,7 @@ Tick each in the results file and record any deviation; these drive the Java ada
 3. Remove all test assets created during the spike from the allowlisted frame; verify frame asset count/listing returns to the pre-spike baseline (or document any leftover test asset precisely).
 4. Clean up scratch credentials/logs (`logs/`, `~/.config/pushframe/` if used with a test config, proxy certs).
 5. Open/update the adapter ticket (or comment on #24) with any deviation that affects the Java adapter, especially endpoint/format/crop/idempotency findings.
-6. Only after a human operator has executed the above and populated observed results should this spike be considered complete. Until then, status remains **pending human execution / not yet verified against a real Aspen**.
+6. This spike was executed by a human operator against the real Aspen on 2027-01-01 and is complete; see [`aura-spike-results.md`](aura-spike-results.md) for observed behavior and deviations. For any future re-run, update the results file and keep status pending until observations are recorded.
 
 ## 9. Provenance and references
 

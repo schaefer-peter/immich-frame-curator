@@ -1,7 +1,9 @@
 name: Publish curator container image
 
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [main]
   workflow_dispatch:
 
@@ -10,15 +12,56 @@ permissions:
   packages: write
 
 concurrency:
-  group: publish-curator-${{ github.ref }}
+  group: publish-curator-${{ github.event.workflow_run.head_branch || github.ref }}
   cancel-in-progress: false
 
 jobs:
   publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve source revision
+        id: source
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_REF: ${{ github.ref }}
+          DISPATCH_SHA: ${{ github.sha }}
+          DISPATCH_BRANCH: ${{ github.ref_name }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            ref="$RUN_HEAD_SHA"
+            sha="$RUN_HEAD_SHA"
+            branch="$RUN_HEAD_BRANCH"
+          else
+            ref="$DISPATCH_REF"
+            sha="$DISPATCH_SHA"
+            branch="$DISPATCH_BRANCH"
+          fi
+          short_sha="${sha:0:7}"
+          if [ "$branch" = "$DEFAULT_BRANCH" ]; then
+            is_default_branch=true
+          else
+            is_default_branch=false
+          fi
+          {
+            echo "ref=$ref"
+            echo "sha=$sha"
+            echo "short_sha=$short_sha"
+            echo "is_default_branch=$is_default_branch"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Check out
         uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.source.outputs.ref }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -36,8 +79,8 @@ jobs:
         with:
           images: ghcr.io/schaefer-peter/immich-frame-curator
           tags: |
-            type=sha,prefix=sha-,format=short
-            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+            type=raw,value=sha-${{ steps.source.outputs.short_sha }}
+            type=raw,value=latest,enable=${{ steps.source.outputs.is_default_branch == 'true' }}
 
       - name: Build and publish curator container image
         uses: docker/build-push-action@v7

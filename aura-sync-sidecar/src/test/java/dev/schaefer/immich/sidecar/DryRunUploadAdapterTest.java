@@ -11,6 +11,7 @@ import dev.schaefer.immich.manifest.ManifestItem;
 import dev.schaefer.immich.manifest.ManifestWindow;
 import dev.schaefer.immich.sidecar.adapters.upload.DryRunUploadAdapter;
 import dev.schaefer.immich.sidecar.domain.PreparedImage;
+import dev.schaefer.immich.sidecar.ports.CleanupAsset;
 import dev.schaefer.immich.sidecar.ports.CleanupOutcome;
 import dev.schaefer.immich.sidecar.ports.CleanupRequest;
 import dev.schaefer.immich.sidecar.ports.UploadOutcome;
@@ -19,7 +20,6 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
-import java.util.Set;
 import org.junit.jupiter.api.Test;
 
 class DryRunUploadAdapterTest {
@@ -61,7 +61,8 @@ class DryRunUploadAdapterTest {
         assertNull(outcome.error());
         assertEquals(1, outcome.attempts());
 
-        CleanupOutcome cleanup = adapter.cleanup(new CleanupRequest("aura", Set.of("sink-1")));
+        CleanupOutcome cleanup = adapter.cleanup(
+                new CleanupRequest("aura", List.of(new CleanupAsset("sink-1", "local-1"))));
 
         assertTrue(cleanup.success());
         assertTrue(cleanup.removedSinkAssetIds().isEmpty());

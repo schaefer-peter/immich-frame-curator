@@ -17,6 +17,7 @@ import dev.schaefer.immich.sidecar.domain.PreparedImage;
 import dev.schaefer.immich.sidecar.domain.SidecarState;
 import dev.schaefer.immich.sidecar.domain.TrackedAsset;
 import dev.schaefer.immich.sidecar.ports.BatchResultStore;
+import dev.schaefer.immich.sidecar.ports.CleanupAsset;
 import dev.schaefer.immich.sidecar.ports.CleanupOutcome;
 import dev.schaefer.immich.sidecar.ports.CleanupRequest;
 import dev.schaefer.immich.sidecar.ports.SidecarStateStore;
@@ -323,15 +324,19 @@ public class SidecarService {
                 && accepted
                 && settings.minSuccessRatio() > 0.0;
         if (cleanupEligible) {
-            Set<String> cleanupTargets = new LinkedHashSet<>();
+            Map<String, CleanupAsset> cleanupTargetsById = new LinkedHashMap<>();
             for (TrackedAsset tracked : currentState.trackedAssets()) {
                 String sinkAssetId = tracked.sinkAssetId();
                 if (sinkAssetId != null
                         && !sinkAssetId.isBlank()
                         && !currentBatchSinkAssetIds.contains(sinkAssetId)) {
-                    cleanupTargets.add(sinkAssetId);
+                    cleanupTargetsById.putIfAbsent(
+                            sinkAssetId,
+                            new CleanupAsset(sinkAssetId, tracked.localIdentifier()));
                 }
             }
+            List<CleanupAsset> cleanupTargets = List.copyOf(cleanupTargetsById.values());
+            Set<String> cleanupTargetIds = cleanupTargetsById.keySet();
             if (!cleanupTargets.isEmpty()) {
                 CleanupOutcome cleanupOutcome;
                 try {
@@ -342,10 +347,10 @@ public class SidecarService {
                     }
                 } catch (RuntimeException failure) {
                     cleanupOutcome = CleanupOutcome.failure(
-                            ErrorMessages.message(failure), Set.of(), cleanupTargets);
+                            ErrorMessages.message(failure), Set.of(), cleanupTargetIds);
                 }
                 for (String removed : cleanupOutcome.removedSinkAssetIds()) {
-                    if (cleanupTargets.contains(removed)) {
+                    if (cleanupTargetIds.contains(removed)) {
                         removedSinkAssetIds.add(removed);
                     }
                 }

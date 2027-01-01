@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import dev.schaefer.immich.sidecar.domain.SidecarState;
 import dev.schaefer.immich.sidecar.domain.TrackedAsset;
+import dev.schaefer.immich.sidecar.ports.CleanupAsset;
 import dev.schaefer.immich.sidecar.ports.CleanupOutcome;
 import dev.schaefer.immich.sidecar.ports.CleanupRequest;
 import dev.schaefer.immich.sidecar.ports.UploadOutcome;
@@ -74,6 +75,11 @@ class SidecarCleanupTest {
         assertEquals(1, cleanupRequests.size());
         assertEquals("aura", cleanupRequests.get(0).sinkId());
         assertEquals(Set.of("sink-old-1", "sink-old-2"), cleanupRequests.get(0).sinkAssetIds());
+        assertEquals(
+                List.of(
+                        new CleanupAsset("sink-old-1", "local-asset-old-1"),
+                        new CleanupAsset("sink-old-2", "local-asset-old-2")),
+                cleanupRequests.get(0).assets());
         SidecarState state = new JsonSidecarStateStore(stateDir).load();
         assertEquals(
                 List.of("sink-a", "sink-b"),
@@ -285,7 +291,12 @@ class SidecarCleanupTest {
         assertNotNull(firstRun.result().cleanupError());
         assertTrue(firstRun.result().cleanupError().contains("sink-old-2"), firstRun.result().cleanupError());
         assertEquals(List.of("asset-a"), uploadCalls);
-        assertEquals(List.of(new CleanupRequest("aura", Set.of("sink-old-1", "sink-old-2"))),
+        assertEquals(
+                List.of(new CleanupRequest(
+                        "aura",
+                        List.of(
+                                new CleanupAsset("sink-old-1", "local-asset-old-1"),
+                                new CleanupAsset("sink-old-2", "local-asset-old-2")))),
                 firstCleanupRequests);
         assertEquals(ItemStatus.UPLOADED, firstRun.result().items().get(0).status());
         assertEquals("sink-a", firstRun.result().items().get(0).sinkAssetId());
@@ -313,7 +324,11 @@ class SidecarCleanupTest {
         assertEquals(CleanupStatus.SUCCEEDED, retryRun.result().cleanupStatus());
         assertTrue(retryRun.result().cleanupError() == null);
         assertTrue(retryUploadCalls.isEmpty());
-        assertEquals(List.of(new CleanupRequest("aura", Set.of("sink-old-2"))), retryCleanupRequests);
+        assertEquals(
+                List.of(new CleanupRequest(
+                        "aura",
+                        List.of(new CleanupAsset("sink-old-2", "local-asset-old-2")))),
+                retryCleanupRequests);
         assertEquals(ItemStatus.UPLOADED, retryRun.result().items().get(0).status());
         assertEquals("sink-a", retryRun.result().items().get(0).sinkAssetId());
         SidecarState finalState = new JsonSidecarStateStore(stateDir).load();

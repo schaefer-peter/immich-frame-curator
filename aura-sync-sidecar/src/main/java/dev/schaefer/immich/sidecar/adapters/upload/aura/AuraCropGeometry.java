@@ -3,9 +3,11 @@ package dev.schaefer.immich.sidecar.adapters.upload.aura;
 import java.util.Locale;
 
 /**
- * Rects are normalized "x,y,width,height" strings derived from the prepared image and the Aspen
- * 4:3 panel aspect ratio; the exact wire encoding is an assumption until the manual Aura spike
- * confirms it.
+ * Pixel rects in the spike-confirmed Aura wire format: four comma-separated integers
+ * {@code "x,y,width,height"} in prepared-image pixels (for example {@code "0,0,1024,2048"} for a
+ * full-image fit or {@code "200,0,1200,900"} for a centered 4:3 crop of a 1600x900 image). The
+ * completed Aura Aspen spike (T7, D5/D6) confirmed integer pixel rects rather than normalized
+ * decimals, with {@code rotation_cw=0} and all four {@code user_*_rect} fields set.
  */
 public final class AuraCropGeometry {
 
@@ -15,8 +17,8 @@ public final class AuraCropGeometry {
     }
 
     public static String centeredCropRect(int width, int height, double targetAspect) {
-        if (width <= 0 || height <= 0) {
-            return fullImageRect();
+        if (width <= 0 || height <= 0 || !(targetAspect > 0.0) || Double.isInfinite(targetAspect)) {
+            return fullImageRect(width, height);
         }
         double imageAspect = (double) width / height;
         double cropX;
@@ -34,23 +36,20 @@ public final class AuraCropGeometry {
             cropX = 0.0;
             cropY = (height - cropHeight) / 2.0;
         }
-        return normalizeRect(cropX, cropY, cropWidth, cropHeight, width, height);
+        return pixelRect(cropX, cropY, cropWidth, cropHeight);
     }
 
-    public static String fullImageRect() {
-        return normalizedRect(0.0, 0.0, 1.0, 1.0);
+    public static String fullImageRect(int width, int height) {
+        return pixelRect(0.0, 0.0, Math.max(0, width), Math.max(0, height));
     }
 
-    private static String normalizeRect(
-            double x, double y, double width, double height, int imageWidth, int imageHeight) {
-        return normalizedRect(
-                x / imageWidth,
-                y / imageHeight,
-                width / imageWidth,
-                height / imageHeight);
-    }
-
-    private static String normalizedRect(double x, double y, double width, double height) {
-        return String.format(Locale.ROOT, "%.4f,%.4f,%.4f,%.4f", x, y, width, height);
+    private static String pixelRect(double x, double y, double width, double height) {
+        return String.format(
+                Locale.ROOT,
+                "%d,%d,%d,%d",
+                Math.round(x),
+                Math.round(y),
+                Math.round(width),
+                Math.round(height));
     }
 }

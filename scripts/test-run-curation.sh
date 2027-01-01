@@ -131,6 +131,13 @@ assert_calls() {
   fi
 }
 
+assert_calls_not_contains() {
+  local needle="$1"
+  if [[ -f "$FAKE_TMP/calls.log" ]] && grep -Fq -- "$needle" "$FAKE_TMP/calls.log"; then
+    fail "call log must not contain '$needle'; log: $(cat "$FAKE_TMP/calls.log")"
+  fi
+}
+
 run_test() {
   local name="$1"
   shift
@@ -270,7 +277,31 @@ test_curator_flags_are_forwarded() {
   export FAKE_CURATOR_EXIT=3
   run_wrapper --discard-open-batch
   assert_rc 0
-  assert_calls $'sidecar 1\ncurator --discard-open-batch'
+  assert_calls "curator --discard-open-batch"
+  assert_log_contains "skipping pre-run sidecar retry"
+}
+
+test_discard_open_batch_skips_failing_pre_sidecar_and_reaches_curator() {
+  seed_manifest "aura-open"
+  export FAKE_SIDECAR_EXIT_1=1
+  export FAKE_CURATOR_EXIT=0
+  run_wrapper --discard-open-batch
+  assert_rc 0
+  assert_calls "curator --discard-open-batch"
+  assert_log_contains "discard-open-batch"
+  assert_log_contains "skipping pre-run sidecar retry"
+  assert_log_contains "curator completed (exit 0)"
+  assert_calls_not_contains "sidecar"
+}
+
+test_discard_open_batch_still_fails_when_curator_fails() {
+  seed_manifest "aura-open"
+  export FAKE_SIDECAR_EXIT_1=1
+  export FAKE_CURATOR_EXIT=1
+  run_wrapper --discard-open-batch
+  assert_rc 1
+  assert_calls "curator --discard-open-batch"
+  assert_log_contains "curator failed (exit 1)"
 }
 
 test_wrapper_honors_custom_dotenv_host_dirs() {
@@ -367,6 +398,8 @@ run_test post_sidecar_fatal_returns_1 test_post_sidecar_fatal_returns_1
 run_test curator_error_returns_1_without_post_sidecar test_curator_error_returns_1_without_post_sidecar
 run_test unexpected_sidecar_exit_is_fatal test_unexpected_sidecar_exit_is_fatal
 run_test curator_flags_are_forwarded test_curator_flags_are_forwarded
+run_test discard_open_batch_skips_failing_pre_sidecar_and_reaches_curator test_discard_open_batch_skips_failing_pre_sidecar_and_reaches_curator
+run_test discard_open_batch_still_fails_when_curator_fails test_discard_open_batch_still_fails_when_curator_fails
 run_test compose_requires_explicit_adapter_and_sidecar_read_only_staging test_compose_requires_explicit_adapter_and_sidecar_read_only_staging
 run_test wrapper_honors_custom_dotenv_host_dirs test_wrapper_honors_custom_dotenv_host_dirs
 run_test wrapper_does_not_export_default_host_dirs_to_compose test_wrapper_does_not_export_default_host_dirs_to_compose
