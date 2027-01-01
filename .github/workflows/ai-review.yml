@@ -25,10 +25,6 @@ on:
         description: Pull request number to review
         required: true
         type: string
-      note:
-        description: Optional note for the workflow log (not sent to the model)
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -119,12 +115,14 @@ jobs:
       - name: Review pull request with OpenRouter
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL || 'anthropic/claude-haiku-5.5' }}
-          OPENROUTER_MAX_TOKENS: ${{ vars.OPENROUTER_MAX_TOKENS || '8000' }}
-          MAX_DIFF_CHARS: ${{ vars.MAX_DIFF_CHARS || '80000' }}
-          MAX_REVIEW_CHUNKS: ${{ vars.MAX_REVIEW_CHUNKS || '15' }}
+          # Unset or empty repository variables use the defaults defined in
+          # .github/scripts/ai_review.py (single source of truth).
+          OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL }}
+          OPENROUTER_MAX_TOKENS: ${{ vars.OPENROUTER_MAX_TOKENS }}
+          MAX_DIFF_CHARS: ${{ vars.MAX_DIFF_CHARS }}
+          MAX_REVIEW_CHUNKS: ${{ vars.MAX_REVIEW_CHUNKS }}
           # Publish completed chunks before the 60-minute job timeout.
-          REVIEW_DEADLINE_SECONDS: ${{ vars.REVIEW_DEADLINE_SECONDS || '3300' }}
+          REVIEW_DEADLINE_SECONDS: ${{ vars.REVIEW_DEADLINE_SECONDS }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # PR_NUMBER is written to GITHUB_ENV by the previous step. The script
           # always uses the live PR head it verifies around the diff fetch.
