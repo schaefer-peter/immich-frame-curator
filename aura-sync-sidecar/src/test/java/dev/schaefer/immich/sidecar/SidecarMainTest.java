@@ -1,0 +1,467 @@
+package dev.schaefer.immich.sidecar;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import dev.schaefer.immich.manifest.BatchResult;
+import dev.schaefer.immich.manifest.BatchStatus;
+import dev.schaefer.immich.manifest.CleanupPolicy;
+import dev.schaefer.immich.manifest.ItemStatus;
+import dev.schaefer.immich.manifest.Manifest;
+import dev.schaefer.immich.manifest.ManifestItem;
+import dev.schaefer.immich.manifest.ManifestReader;
+import dev.schaefer.immich.manifest.ManifestWindow;
+import dev.schaefer.immich.manifest.ManifestWriter;
+import dev.schaefer.immich.sidecar.adapters.state.FileBatchResultStore;
+import dev.schaefer.immich.sidecar.adapters.state.JsonSidecarStateStore;
+import dev.schaefer.immich.sidecar.adapters.upload.UploadPortFactory;
+import dev.schaefer.immich.sidecar.application.SidecarService;
+import dev.schaefer.immich.sidecar.config.SidecarConfig;
+import dev.schaefer.immich.sidecar.domain.SidecarState;
+import dev.schaefer.immich.sidecar.ports.CleanupOutcome;
+import dev.schaefer.immich.sidecar.ports.CleanupRequest;
+import dev.schaefer.immich.sidecar.ports.UploadOutcome;
+import dev.schaefer.immich.sidecar.ports.UploadPort;
+import dev.schaefer.immich.sidecar.ports.UploadRequest;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import tools.jackson.databind.ObjectMapper;
+
+class SidecarMainTest {
+
+    private static final Instant NOW = Instant.parse("2026-12-22T12:00:00Z");
+    private static final Instant GENERATED_AT = Instant.parse("2026-12-22T11:00:00Z");
+    private static final Instant CAPTURED_AT = Instant.parse("2025-12-22T10:00:00Z");
+    private static final LocalDate CAPTURE_DATE = LocalDate.of(2025, 12, 22);
+    private static final LocalDate REFERENCE_DATE = LocalDate.of(2026, 12, 22);
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
+    @TempDir
+    Path tempDir;
+
+    @Test
+    void dryRunAdapterProcessesValidFixtureAndWritesPerBatchResultAndState() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        Manifest manifest = writeFixture(stagingDir, "batch-1", List.of("asset-a", "asset-b"));
+        TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("dry-run"));
+
+        RunResult run = runMain(config, new UploadPortFactory());
+
+        assertEquals(0, run.exitCode(), run.err());
+        assertTrue(run.out().contains("Adapter: dry-run"), run.out());
+        assertTrue(run.out().contains("Batch: batch-1"), run.out());
+        assertTrue(run.out().contains("Status: success"), run.out());
+
+        Path resultFile = stateDir.resolve("results/batch-1.json");
+        assertTrue(Files.isRegularFile(resultFile));
+        BatchResult result = objectMapper.readValue(resultFile.toFile(), BatchResult.class);
+        assertEquals(BatchResult.CURRENT_SCHEMA_VERSION, result.schemaVersion());
+        assertEquals(manifest.batchId(), result.batchId());
+        assertEquals(BatchStatus.SUCCESS, result.status());
+        assertEquals(NOW, result.startedAt());
+        assertEquals(NOW, result.finishedAt());
+        assertEquals(2, result.items().size());
+        assertEquals(ItemStatus.UPLOADED, result.items().get(0).status());
+        assertEquals("asset-a", result.items().get(0).assetId());
+        assertNotNull(result.items().get(0).localIdentifier());
+        assertFalse(result.items().get(0).localIdentifier().isBlank());
+        assertEquals(1, result.items().get(0).attempts());
+        assertEquals(NOW, result.items().get(0).startedAt());
+        assertEquals(NOW, result.items().get(0).finishedAt());
+        assertNotNull(result.items().get(1).localIdentifier());
+        assertFalse(
+                result.items().get(0).localIdentifier().equals(result.items().get(1).localIdentifier()));
+
+        Path stateFile = stateDir.resolve("sidecar-state.json");
+        assertTrue(Files.isRegularFile(stateFile));
+        SidecarState state = objectMapper.readValue(stateFile.toFile(), SidecarState.class);
+        assertEquals(SidecarState.CURRENT_SCHEMA_VERSION, state.schemaVersion());
+        assertEquals("batch-1", state.lastBatchId());
+        assertEquals(BatchStatus.SUCCESS, state.lastBatchStatus());
+        assertEquals(NOW, state.updatedAt());
+        assertTrue(state.trackedAssets().isEmpty());
+        assertEquals(
+                List.of("results", "sidecar-state.json"),
+                directoryNames(stateDir));
+        assertEquals(List.of("batch-1.json"), directoryNames(stateDir.resolve("results")));
+    }
+
+    private static List<String> directoryNames(Path directory) {
+        try (var files = Files.list(directory)) {
+            return files.map(path -> path.getFileName().toString()).sorted().toList();
+        } catch (IOException failure) {
+            throw new IllegalStateException(failure);
+        }
+    }
+
+    @Test
+    void alreadySuccessfulBatchIsSkippedIdempotently() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        writeFixture(stagingDir, "batch-1", List.of("asset-a"));
+        TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("dry-run"));
+        assertEquals(0, runMain(config, new UploadPortFactory()).exitCode());
+
+        Path resultFile = stateDir.resolve("results/batch-1.json");
+        Path stateFile = stateDir.resolve("sidecar-state.json");
+        byte[] firstResult = Files.readAllBytes(resultFile);
+        byte[] firstState = Files.readAllBytes(stateFile);
+
+        AtomicInteger calls = new AtomicInteger();
+        UploadPort failingPort = new UploadPort() {
+            @Override
+            public String adapterName() {
+                return "failing";
+            }
+
+            @Override
+            public UploadOutcome upload(UploadRequest request) {
+                calls.incrementAndGet();
+                return UploadOutcome.failed("must not be called");
+            }
+
+            @Override
+            public CleanupOutcome cleanup(CleanupRequest request) {
+                return CleanupOutcome.success(Set.of());
+            }
+        };
+        UploadPortFactory factory = new UploadPortFactory() {
+            @Override
+            public UploadPort create(Optional<String> configuredAdapter) {
+                return failingPort;
+            }
+        };
+
+        RunResult second = runMain(config, factory);
+
+        assertEquals(0, second.exitCode(), second.err());
+        assertEquals(0, calls.get());
+        assertTrue(second.out().contains("Skipped: true"), second.out());
+        assertArrayEquals(firstResult, Files.readAllBytes(resultFile));
+        assertArrayEquals(firstState, Files.readAllBytes(stateFile));
+    }
+
+    @Test
+    void partialUploadWritesPartialResultTracksUploadsAndReturnsExitTwo() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        writeFixture(stagingDir, "batch-partial", List.of("asset-a", "asset-b", "asset-c"));
+        TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("dry-run"));
+        List<String> attempted = new ArrayList<>();
+        UploadPort partialPort = new UploadPort() {
+            @Override
+            public String adapterName() {
+                return "partial-fake";
+            }
+
+            @Override
+            public UploadOutcome upload(UploadRequest request) {
+                attempted.add(request.item().assetId());
+                if (attempted.size() == 1) {
+                    return UploadOutcome.uploaded("sink-1");
+                }
+                return UploadOutcome.failed("http 500");
+            }
+
+            @Override
+            public CleanupOutcome cleanup(CleanupRequest request) {
+                return CleanupOutcome.success(Set.of());
+            }
+        };
+        UploadPortFactory factory = new UploadPortFactory() {
+            @Override
+            public UploadPort create(Optional<String> configuredAdapter) {
+                return partialPort;
+            }
+        };
+
+        RunResult run = runMain(config, factory);
+
+        assertEquals(2, run.exitCode(), run.err());
+        assertTrue(run.out().contains("Status: partial"), run.out());
+        assertEquals(List.of("asset-a", "asset-b"), attempted);
+
+        BatchResult result = objectMapper.readValue(
+                stateDir.resolve("results/batch-partial.json").toFile(), BatchResult.class);
+        assertEquals(BatchStatus.PARTIAL, result.status());
+        assertEquals(3, result.items().size());
+        assertEquals(ItemStatus.UPLOADED, result.items().get(0).status());
+        assertEquals("sink-1", result.items().get(0).sinkAssetId());
+        assertEquals(ItemStatus.FAILED, result.items().get(1).status());
+        assertEquals("http 500", result.items().get(1).error());
+        assertNull(result.items().get(1).sinkAssetId());
+        assertEquals(ItemStatus.SKIPPED, result.items().get(2).status());
+        assertTrue(result.items().get(2).error().contains("not attempted"));
+        assertEquals(0, result.items().get(2).attempts());
+
+        SidecarState state = objectMapper.readValue(
+                stateDir.resolve("sidecar-state.json").toFile(), SidecarState.class);
+        assertEquals(BatchStatus.PARTIAL, state.lastBatchStatus());
+        assertEquals(1, state.trackedAssets().size());
+        assertEquals("asset-a", state.trackedAssets().get(0).assetId());
+        assertEquals("sink-1", state.trackedAssets().get(0).sinkAssetId());
+        assertEquals(
+                result.items().get(0).localIdentifier(),
+                state.trackedAssets().get(0).localIdentifier());
+    }
+
+    @Test
+    void separateBatchesKeepSeparateVersionedResultFiles() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        writeFixture(stagingDir, "batch-1", List.of("asset-a"));
+        TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("dry-run"));
+        assertEquals(0, runMain(config, new UploadPortFactory()).exitCode());
+
+        writeFixture(stagingDir, "batch-2", List.of("asset-b"));
+        assertEquals(0, runMain(config, new UploadPortFactory()).exitCode());
+
+        BatchResult first = objectMapper.readValue(
+                stateDir.resolve("results/batch-1.json").toFile(), BatchResult.class);
+        BatchResult second = objectMapper.readValue(
+                stateDir.resolve("results/batch-2.json").toFile(), BatchResult.class);
+        assertEquals("batch-1", first.batchId());
+        assertEquals("batch-2", second.batchId());
+        assertEquals(BatchResult.CURRENT_SCHEMA_VERSION, first.schemaVersion());
+        assertEquals(BatchResult.CURRENT_SCHEMA_VERSION, second.schemaVersion());
+
+        SidecarState state = objectMapper.readValue(
+                stateDir.resolve("sidecar-state.json").toFile(), SidecarState.class);
+        assertEquals("batch-2", state.lastBatchId());
+    }
+
+    @Test
+    void rejectsUnsupportedManifestSchemaVersion() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        String sha = stageFile(stagingDir, "batches/batch-1/asset-a.jpg", "image-bytes");
+        writeRawManifest(stagingDir, manifest("batch-1", "batches/batch-1/asset-a.jpg", sha, false, 2));
+
+        assertFatalRejection(stagingDir, stateDir, "schemaVersion");
+    }
+
+    @Test
+    void rejectsManifestSha256Mismatch() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        stageFile(stagingDir, "batches/batch-1/asset-a.jpg", "image-bytes");
+        writeRawManifest(stagingDir, manifest("batch-1", "batches/batch-1/asset-a.jpg", "deadbeef", false, 1));
+
+        assertFatalRejection(stagingDir, stateDir, "SHA-256 mismatch");
+    }
+
+    @Test
+    void rejectsManifestPathTraversalAndAbsolutePaths() throws IOException {
+        for (String stagedFile : List.of("../escape.jpg", "/abs/path.jpg")) {
+            Path caseDir = tempDir.resolve("case-" + Math.abs(stagedFile.hashCode()));
+            Path stagingDir = caseDir.resolve("staging");
+            Path stateDir = caseDir.resolve("state");
+            writeRawManifest(stagingDir, manifest("batch-1", stagedFile, "deadbeef", false, 1));
+
+            assertFatalRejection(stagingDir, stateDir, "stagedFile");
+        }
+    }
+
+    @Test
+    void rejectsDryRunManifest() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        String sha = stageFile(stagingDir, "batches/batch-1/asset-a.jpg", "image-bytes");
+        writeRawManifest(stagingDir, manifest("batch-1", "batches/batch-1/asset-a.jpg", sha, true, 1));
+
+        assertFatalRejection(stagingDir, stateDir, "dryRun");
+    }
+
+    @Test
+    void rejectsMissingManifest() {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+
+        assertFatalRejection(stagingDir, stateDir, "Manifest file does not exist");
+    }
+
+    @Test
+    void rejectsUnsafeBatchIdFromManifest() throws IOException {
+        Path stagingDir = tempDir.resolve("staging");
+        Path stateDir = tempDir.resolve("state");
+        String sha = stageFile(stagingDir, "batches/batch-1/asset-a.jpg", "image-bytes");
+        writeRawManifest(stagingDir, manifest("../escape", "batches/batch-1/asset-a.jpg", sha, false, 1));
+
+        assertFatalRejection(stagingDir, stateDir, "Unsafe batchId");
+        assertFalse(Files.exists(tempDir.resolve("state/results/../escape.json")));
+    }
+
+    @Test
+    void missingOrUnimplementedAdapterSelectionExitsFatalWithoutWritingOutputs() throws IOException {
+        for (String adapter : List.of("aura-api", "manual-export")) {
+            Path caseDir = tempDir.resolve("adapter-" + adapter);
+            Path stagingDir = caseDir.resolve("staging");
+            Path stateDir = caseDir.resolve("state");
+            writeFixture(stagingDir, "batch-1", List.of("asset-a"));
+            TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of(adapter));
+
+            RunResult run = runMain(config, new UploadPortFactory());
+
+            assertEquals(1, run.exitCode(), run.err());
+            assertTrue(run.err().contains(adapter), run.err());
+            assertTrue(run.err().contains("not implemented"), run.err());
+            assertFalse(Files.exists(stateDir.resolve("sidecar-state.json")));
+            assertFalse(Files.exists(stateDir.resolve("results/batch-1.json")));
+        }
+
+        Path missingStaging = tempDir.resolve("missing/staging");
+        Path missingState = tempDir.resolve("missing/state");
+        writeFixture(missingStaging, "batch-1", List.of("asset-a"));
+        RunResult missing = runMain(
+                new TestConfig(missingStaging, missingState, Optional.empty()),
+                new UploadPortFactory());
+
+        assertEquals(1, missing.exitCode(), missing.err());
+        assertTrue(missing.err().contains("configured explicitly"), missing.err());
+        assertFalse(Files.exists(missingState.resolve("sidecar-state.json")));
+        assertFalse(Files.exists(missingState.resolve("results/batch-1.json")));
+    }
+
+    private void assertFatalRejection(Path stagingDir, Path stateDir, String expectedError) {
+        TestConfig config = new TestConfig(stagingDir, stateDir, Optional.of("dry-run"));
+
+        RunResult run = runMain(config, new UploadPortFactory());
+
+        assertEquals(1, run.exitCode(), run.err());
+        assertTrue(run.err().contains(expectedError), run.err());
+        assertFalse(Files.exists(stateDir.resolve("sidecar-state.json")));
+        if (Files.isDirectory(stateDir.resolve("results"))) {
+            try (var files = Files.list(stateDir.resolve("results"))) {
+                assertEquals(0, files.count());
+            } catch (IOException failure) {
+                throw new IllegalStateException(failure);
+            }
+        }
+    }
+
+    private String stageFile(Path stagingDir, String stagedFile, String content) throws IOException {
+        Path stagedPath = stagingDir.resolve(stagedFile);
+        Files.createDirectories(stagedPath.getParent());
+        Files.writeString(stagedPath, content);
+        return ManifestWriter.sha256Hex(stagedPath);
+    }
+
+    private void writeRawManifest(Path stagingDir, Manifest manifest) throws IOException {
+        Files.createDirectories(stagingDir);
+        objectMapper
+                .writerWithDefaultPrettyPrinter()
+                .writeValue(stagingDir.resolve("manifest.json").toFile(), manifest);
+    }
+
+    private static Manifest manifest(
+            String batchId, String stagedFile, String sha256, boolean dryRun, int schemaVersion) {
+        return new Manifest(
+                schemaVersion,
+                batchId,
+                GENERATED_AT,
+                Manifest.SINK_ID,
+                dryRun,
+                new ManifestWindow(REFERENCE_DATE, 14, 14),
+                CleanupPolicy.REPLACE_TRACKED,
+                List.of(new ManifestItem(
+                        "asset-a",
+                        "asset-a.jpg",
+                        stagedFile,
+                        sha256,
+                        CAPTURED_AT,
+                        CAPTURE_DATE,
+                        4000,
+                        3000)));
+    }
+
+    private RunResult runMain(TestConfig config, UploadPortFactory factory) {
+        ManifestReader manifestReader = new ManifestReader(objectMapper);
+        JsonSidecarStateStore stateStore = new JsonSidecarStateStore(config.stateDir());
+        FileBatchResultStore resultStore = new FileBatchResultStore(config.stateDir());
+        SidecarService service = new SidecarService(
+                manifestReader,
+                stateStore,
+                resultStore,
+                Clock.fixed(NOW, ZoneOffset.UTC));
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        SidecarMain main = new SidecarMain(
+                config,
+                service,
+                factory,
+                new PrintStream(out, true, StandardCharsets.UTF_8),
+                new PrintStream(err, true, StandardCharsets.UTF_8));
+
+        int exitCode = main.run();
+
+        return new RunResult(
+                exitCode,
+                out.toString(StandardCharsets.UTF_8),
+                err.toString(StandardCharsets.UTF_8));
+    }
+
+    private Manifest writeFixture(Path stagingDir, String batchId, List<String> assetIds) throws IOException {
+        ManifestWriter writer = new ManifestWriter(objectMapper);
+        List<ManifestItem> items = assetIds.stream()
+                .map(assetId -> {
+                    String stagedFile = "batches/" + batchId + "/" + assetId + ".jpg";
+                    Path stagedPath = stagingDir.resolve(stagedFile);
+                    try {
+                        Files.createDirectories(stagedPath.getParent());
+                        Files.writeString(stagedPath, "image-bytes-" + assetId);
+                        String sha256 = ManifestWriter.sha256Hex(stagedPath);
+                        return new ManifestItem(
+                                assetId,
+                                assetId + ".jpg",
+                                stagedFile,
+                                sha256,
+                                CAPTURED_AT,
+                                CAPTURE_DATE,
+                                4000,
+                                3000);
+                    } catch (IOException failure) {
+                        throw new IllegalStateException(failure);
+                    }
+                })
+                .toList();
+        Manifest manifest = new Manifest(
+                Manifest.CURRENT_SCHEMA_VERSION,
+                batchId,
+                GENERATED_AT,
+                Manifest.SINK_ID,
+                false,
+                new ManifestWindow(REFERENCE_DATE, 14, 14),
+                CleanupPolicy.REPLACE_TRACKED,
+                items);
+        writer.write(stagingDir, manifest);
+        return manifest;
+    }
+
+    private record RunResult(int exitCode, String out, String err) {
+    }
+
+    private record TestConfig(Path stagingDir, Path stateDir, Optional<String> adapter)
+            implements SidecarConfig {
+    }
+}
