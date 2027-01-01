@@ -2,11 +2,13 @@ package dev.schaefer.immich.curator;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.schaefer.immich.curator.adapters.immich.ImmichApiClient;
 import dev.schaefer.immich.curator.adapters.immich.ImmichRestAssetSource;
 import dev.schaefer.immich.curator.application.SeasonalCuratorService;
 import dev.schaefer.immich.curator.application.SeasonalWindowFilter;
+import dev.schaefer.immich.curator.config.BatchLifecycleConfig;
 import dev.schaefer.immich.curator.config.CuratorConfig;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.inject.Inject;
@@ -32,12 +34,21 @@ class QuarkusConfigSmokeTest {
     @Inject
     CuratorConfig curatorConfig;
 
+    @Inject
+    BatchLifecycleConfig batchLifecycleConfig;
+
     @Test
     void wiresImmichClientConfigAndCurationService() {
         assertNotNull(client);
         assertNotNull(source);
         assertNotNull(filter);
         assertNotNull(curatorService);
+    }
+
+    @Test
+    void exposesBatchLifecycleDefaults() {
+        assertTrue(batchLifecycleConfig.sidecarResultsDir().isEmpty());
+        assertEquals(1, batchLifecycleConfig.stagingRetention());
     }
 
     @Test

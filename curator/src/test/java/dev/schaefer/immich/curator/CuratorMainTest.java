@@ -17,11 +17,13 @@ import dev.schaefer.immich.curator.domain.ImmichAsset;
 import dev.schaefer.immich.curator.domain.ScoredAsset;
 import dev.schaefer.immich.curator.ports.ImmichAssetSource;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -46,7 +48,7 @@ class CuratorMainTest {
 
         MainRun run = runMain(config, "--bogus");
 
-        assertNotEquals(0, run.exitCode());
+        assertEquals(1, run.exitCode());
         assertTrue(run.err().contains("Unknown argument: --bogus"));
         assertTrue(run.err().contains("Usage:"));
         assertFalse(Files.exists(config.stateFile()));
@@ -82,21 +84,59 @@ class CuratorMainTest {
         assertFalse(Files.exists(liveConfig.stagingDir()));
     }
 
+    @Test
+    void openBatchReturnsExitCodeThreeAndDiscardFlagCreatesNewBatch() throws IOException {
+        TestConfig config = new TestConfig(tempDir, false);
+        Clock dayOne = Clock.fixed(NOW, ZoneOffset.UTC);
+        Clock dayTwo = Clock.fixed(NOW.plus(Duration.ofDays(1)), ZoneOffset.UTC);
+
+        MainRun first = runMainAt(config, dayOne);
+        assertEquals(0, first.exitCode());
+        Path manifestFile = config.stagingDir().resolve("manifest.json");
+        String firstManifest = Files.readString(manifestFile);
+        JsonFileStateStore store = new JsonFileStateStore(config.stateFile(), new ObjectMapper());
+        String firstBatchId = store.load().pendingUploads().get(0).batchId();
+
+        MainRun blocked = runMainAt(config, dayTwo);
+        assertEquals(3, blocked.exitCode());
+        assertTrue(blocked.out().contains("Open batch: " + firstBatchId));
+        assertEquals(firstManifest, Files.readString(manifestFile));
+
+        MainRun discarded = runMainAt(config, dayTwo, "--discard-open-batch");
+        assertEquals(0, discarded.exitCode());
+        assertNotEquals(firstManifest, Files.readString(manifestFile));
+        assertTrue(store.load().discardedBatchIds().contains(firstBatchId));
+    }
+
     private MainRun runMain(TestConfig config, String... args) {
+        return runMainAt(config, Clock.fixed(NOW, ZoneOffset.UTC), args);
+    }
+
+    private MainRun runMainAt(TestConfig config, Clock clock, String... args) {
         ObjectMapper objectMapper = new ObjectMapper();
         JsonFileStateStore stateStore = new JsonFileStateStore(config.stateFile(), objectMapper);
-        LocalStagingSink sink = new LocalStagingSink(config.stagingDir(), objectMapper);
-        ImmichAssetSource source = () -> List.of(new ImmichAsset(
-                "asset-a",
-                "IMAGE",
-                "winter.jpg",
-                Instant.parse("2026-12-22T10:00:00Z"),
-                false,
-                false,
-                false,
-                4000,
-                3000,
-                LocalDateTime.of(2026, 12, 22, 23, 30)));
+        ImmichAssetSource source = new ImmichAssetSource() {
+            @Override
+            public List<ImmichAsset> fetchAssets() {
+                return List.of(new ImmichAsset(
+                        "asset-a",
+                        "IMAGE",
+                        "winter.jpg",
+                        Instant.parse("2026-12-22T10:00:00Z"),
+                        false,
+                        false,
+                        false,
+                        4000,
+                        3000,
+                        LocalDateTime.of(2026, 12, 22, 23, 30)));
+            }
+
+            @Override
+            public Optional<byte[]> downloadOriginal(String assetId) {
+                return Optional.of(("image-" + assetId).getBytes(StandardCharsets.UTF_8));
+            }
+        };
+        LocalStagingSink sink = new LocalStagingSink(config.stagingDir(), objectMapper, source);
         TimeWindowScorer scorer = (candidates, now) ->
                 candidates.stream().map(asset -> new ScoredAsset(asset, 1.0)).toList();
         SeasonalCuratorService service = new SeasonalCuratorService(
@@ -108,7 +148,13 @@ class CuratorMainTest {
                 sink,
                 10,
                 ZoneOffset.UTC,
-                Clock.fixed(NOW, ZoneOffset.UTC));
+                3,
+                10,
+                14,
+                clock,
+                config.stagingDir(),
+                config.root.resolve("state/results"),
+                1);
         ImmichConfig immichConfig = new ImmichConfig() {
             @Override
             public String baseUrl() {

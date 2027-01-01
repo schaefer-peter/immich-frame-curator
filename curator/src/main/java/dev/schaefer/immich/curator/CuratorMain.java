@@ -18,6 +18,7 @@ import java.util.Objects;
 public class CuratorMain implements QuarkusApplication {
 
     private static final String DRY_RUN_FLAG = "--dry-run";
+    private static final String DISCARD_OPEN_BATCH_FLAG = "--discard-open-batch";
 
     private final SeasonalCuratorService curatorService;
     private final CuratorConfig curatorConfig;
@@ -48,43 +49,56 @@ public class CuratorMain implements QuarkusApplication {
 
     @Override
     public int run(String... args) {
-        boolean dryRun;
+        Options options;
         try {
-            dryRun = parseDryRun(args);
+            options = parseOptions(args);
         } catch (IllegalArgumentException failure) {
             err.println(failure.getMessage());
-            err.println("Usage: immich-frame-curator [" + DRY_RUN_FLAG + "]");
-            return 2;
+            err.println("Usage: immich-frame-curator [" + DRY_RUN_FLAG + "] ["
+                    + DISCARD_OPEN_BATCH_FLAG + "]");
+            return 1;
         }
         try {
-            CuratorRunResult result = curatorService.run(dryRun);
+            CuratorRunResult result = curatorService.run(
+                    options.dryRun(), false, options.discardOpenBatch());
             printSummary(result);
-            return 0;
+            return result.skippedDueToOpenBatch() ? 3 : 0;
         } catch (RuntimeException failure) {
             err.println("Curation failed: " + failure.getMessage());
             return 1;
         }
     }
 
-    private boolean parseDryRun(String... args) {
+    private Options parseOptions(String... args) {
         boolean dryRun = curatorConfig.dryRun();
+        boolean discardOpenBatch = false;
         if (args == null) {
-            return dryRun;
+            return new Options(dryRun, discardOpenBatch);
         }
         for (String arg : args) {
             if (DRY_RUN_FLAG.equals(arg)) {
                 dryRun = true;
+            } else if (DISCARD_OPEN_BATCH_FLAG.equals(arg)) {
+                discardOpenBatch = true;
             } else {
                 throw new IllegalArgumentException("Unknown argument: " + arg);
             }
         }
-        return dryRun;
+        return new Options(dryRun, discardOpenBatch);
+    }
+
+    private record Options(boolean dryRun, boolean discardOpenBatch) {
     }
 
     private void printSummary(CuratorRunResult result) {
         ZoneId zone = ZoneId.of(curatorConfig.timezone());
         out.println("Immich base URL: " + immichConfig.baseUrl());
         out.println("Dry run: " + result.dryRun());
+        if (result.skippedDueToOpenBatch()) {
+            out.println("Open batch: " + result.openBatchId());
+            out.println("Skipped because a batch is open");
+            return;
+        }
         out.println("Already ran today: " + result.alreadyRanToday());
         out.println("Fetched candidates: " + result.fetchedCandidates());
         out.println("Seasonal matches: " + result.seasonalMatches());
