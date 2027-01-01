@@ -70,33 +70,21 @@ jobs:
 
   container-check:
     needs: [test, checkstyle, spotbugs]
-    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Check out
         uses: actions/checkout@v7
 
-      - name: Check for Containerfile.jvm
-        id: containerfile
-        run: |
-          if [ -f Containerfile.jvm ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "Containerfile.jvm does not exist yet; skipping container image build." >> "$GITHUB_STEP_SUMMARY"
-          fi
-
       - name: Set up Docker Buildx
-        if: steps.containerfile.outputs.exists == 'true'
         uses: docker/setup-buildx-action@v4
 
-      - name: Build container image
-        if: steps.containerfile.outputs.exists == 'true'
+      - name: Build curator container image
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: ./Containerfile.jvm
+          file: ./curator/Containerfile.jvm
+          platforms: linux/amd64
           push: false
           load: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=curator
+          cache-to: type=gha,mode=max,scope=curator
