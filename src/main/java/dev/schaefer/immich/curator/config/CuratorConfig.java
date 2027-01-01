@@ -59,4 +59,10 @@ public interface CuratorConfig {
 
     @WithDefault("600")
     Optional<Integer> minHeight();
+
+    @WithDefault("1600")
+    int preferredWidth();
+
+    @WithDefault("1200")
+    int preferredHeight();
 }
