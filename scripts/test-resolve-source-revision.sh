@@ -49,6 +49,7 @@ expect sha abcdef0123456789
 expect short_sha abcdef0
 expect is_default_branch true
 expect tag_latest true
+expect release_tag ""
 finish_case
 
 # Case 2: workflow_run on main for an older commit -> sha tag only, latest not moved backwards.
@@ -66,6 +67,7 @@ CASE_OK=1
 expect sha 1111111aaaaaaaaa
 expect is_default_branch true
 expect tag_latest false
+expect release_tag ""
 finish_case
 
 # Case 3: manual dispatch on main -> sha tag only, never latest.
@@ -83,6 +85,7 @@ GITHUB_OUTPUT="$CURRENT_OUT" \
 CASE_OK=1
 expect is_default_branch true
 expect tag_latest false
+expect release_tag ""
 finish_case
 
 # Case 4: workflow_run on a feature branch -> neither default nor latest.
@@ -99,6 +102,7 @@ GITHUB_OUTPUT="$CURRENT_OUT" \
 CASE_OK=1
 expect is_default_branch false
 expect tag_latest false
+expect release_tag ""
 finish_case
 
 # Case 5: workflow_run on main with missing head verification -> no latest.
@@ -114,7 +118,99 @@ GITHUB_OUTPUT="$CURRENT_OUT" \
 CASE_OK=1
 expect is_default_branch true
 expect tag_latest false
+expect release_tag ""
 finish_case
+
+# Case 6: push of a v* tag -> release tag derived from the git tag, never latest.
+CURRENT_NAME="push v tag publishes release tag without latest"
+CURRENT_OUT="$TEST_ROOT/push-v-tag.out"
+: >"$CURRENT_OUT"
+GITHUB_OUTPUT="$CURRENT_OUT" \
+  EVENT_NAME=push \
+  PUSH_REF=refs/tags/v1.2.3 \
+  PUSH_SHA=5555555eeeeeeeee \
+  DEFAULT_BRANCH=main \
+  MAIN_HEAD_SHA=5555555eeeeeeeee \
+  bash "$RESOLVE"
+CASE_OK=1
+expect ref refs/tags/v1.2.3
+expect sha 5555555eeeeeeeee
+expect short_sha 5555555
+expect is_default_branch false
+expect tag_latest false
+expect release_tag v1.2.3
+finish_case
+
+# Case 7: push of a non-v tag -> no release tag.
+CURRENT_NAME="push non-v tag does not publish a release tag"
+CURRENT_OUT="$TEST_ROOT/push-non-v-tag.out"
+: >"$CURRENT_OUT"
+GITHUB_OUTPUT="$CURRENT_OUT" \
+  EVENT_NAME=push \
+  PUSH_REF=refs/tags/release-1 \
+  PUSH_SHA=6666666fffffffff \
+  DEFAULT_BRANCH=main \
+  MAIN_HEAD_SHA=6666666fffffffff \
+  bash "$RESOLVE"
+CASE_OK=1
+expect is_default_branch false
+expect tag_latest false
+expect release_tag ""
+finish_case
+
+# Case 8: workflow_run on a branch named like a v tag -> no release tag.
+CURRENT_NAME="workflow_run branch named like a v tag does not publish a release tag"
+CURRENT_OUT="$TEST_ROOT/workflow-run-v-branch.out"
+: >"$CURRENT_OUT"
+GITHUB_OUTPUT="$CURRENT_OUT" \
+  EVENT_NAME=workflow_run \
+  RUN_HEAD_SHA=7777777aaaaaaaaa \
+  RUN_HEAD_BRANCH=v1.2.3 \
+  DEFAULT_BRANCH=main \
+  MAIN_HEAD_SHA=7777777aaaaaaaaa \
+  bash "$RESOLVE"
+CASE_OK=1
+expect is_default_branch false
+expect tag_latest false
+expect release_tag ""
+finish_case
+
+# Case 9: manual dispatch on a v tag -> sha tag only, no release or latest tag.
+CURRENT_NAME="workflow_dispatch on v tag does not publish release or latest tags"
+CURRENT_OUT="$TEST_ROOT/dispatch-v-tag.out"
+: >"$CURRENT_OUT"
+GITHUB_OUTPUT="$CURRENT_OUT" \
+  EVENT_NAME=workflow_dispatch \
+  DISPATCH_REF=refs/tags/v1.2.3 \
+  DISPATCH_SHA=8888888bbbbbbbbb \
+  DISPATCH_BRANCH=v1.2.3 \
+  DEFAULT_BRANCH=main \
+  MAIN_HEAD_SHA=8888888bbbbbbbbb \
+  bash "$RESOLVE"
+CASE_OK=1
+expect is_default_branch false
+expect tag_latest false
+expect release_tag ""
+finish_case
+
+# Case 10: pull request event -> resolver fails closed and publishes nothing.
+CURRENT_NAME="pull_request event is rejected"
+CURRENT_OUT="$TEST_ROOT/pull-request.out"
+: >"$CURRENT_OUT"
+if GITHUB_OUTPUT="$CURRENT_OUT" \
+  EVENT_NAME=pull_request \
+  DISPATCH_REF=refs/pull/42/merge \
+  DISPATCH_SHA=9999999ccccccccc \
+  DISPATCH_BRANCH=feature/test \
+  DEFAULT_BRANCH=main \
+  MAIN_HEAD_SHA=9999999ccccccccc \
+  bash "$RESOLVE" >/dev/null 2>&1 || [ -s "$CURRENT_OUT" ]; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: %s\n' "$CURRENT_NAME" >&2
+else
+  PASS=$((PASS + 1))
+  printf 'PASS: %s\n' "$CURRENT_NAME"
+fi
 
 printf '\nSource revision resolver tests: %d passed, %d failed\n' "$PASS" "$FAIL"
 if [[ "$FAIL" -ne 0 ]]; then

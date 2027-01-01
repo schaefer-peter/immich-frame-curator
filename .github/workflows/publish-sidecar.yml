@@ -1,6 +1,9 @@
 name: Publish sidecar container image
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_run:
     workflows: [CI]
     types: [completed]
@@ -19,6 +22,8 @@ jobs:
   publish:
     if: >-
       github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' &&
+       startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push')
@@ -42,6 +47,8 @@ jobs:
           DISPATCH_REF: ${{ github.ref }}
           DISPATCH_SHA: ${{ github.sha }}
           DISPATCH_BRANCH: ${{ github.ref_name }}
+          PUSH_REF: ${{ github.ref }}
+          PUSH_SHA: ${{ github.sha }}
           RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -65,6 +72,7 @@ jobs:
           images: ghcr.io/schaefer-peter/aura-sync-sidecar
           tags: |
             type=raw,value=sha-${{ steps.source.outputs.short_sha }}
+            type=raw,value=${{ steps.source.outputs.release_tag }},enable=${{ steps.source.outputs.release_tag != '' }}
             type=raw,value=latest,enable=${{ steps.source.outputs.tag_latest == 'true' }}
 
       - name: Build and publish sidecar container image
