@@ -177,7 +177,7 @@ public class ImmichRestAssetSource implements ImmichAssetSource {
                 dto.type(),
                 fileName,
                 takenAt,
-                Boolean.TRUE.equals(dto.isFavorite()),
+                dto.isFavorite(),
                 Boolean.TRUE.equals(dto.isArchived()),
                 Boolean.TRUE.equals(dto.isTrashed()),
                 dto.width(),
