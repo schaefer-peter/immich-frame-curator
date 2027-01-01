@@ -88,3 +88,26 @@ jobs:
           load: false
           cache-from: type=gha,scope=curator
           cache-to: type=gha,mode=max,scope=curator
+
+      - name: Build sidecar container image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./aura-sync-sidecar/Containerfile.jvm
+          platforms: linux/amd64
+          push: false
+          load: false
+          cache-from: type=gha,scope=sidecar
+          cache-to: type=gha,mode=max,scope=sidecar
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Check shell scripts
+        run: bash -n scripts/run-curation.sh scripts/test-run-curation.sh scripts/verify-e2e.sh
+
+      - name: Run cron wrapper tests
+        run: bash scripts/test-run-curation.sh
