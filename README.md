@@ -17,6 +17,9 @@ spike runbook.
 - JDK 21
 - Gradle wrapper included (`./gradlew`)
 - Docker + Docker Compose for the NAS deployment (images target `linux/amd64`)
+- Immich server **2.5.0 or later** (the curator relies on asset `width`/`height`
+  fields added in 2.5.0; on older servers every photo lacks dimensions, is skipped,
+  and no batch is selected)
 
 ## Repository layout
 
