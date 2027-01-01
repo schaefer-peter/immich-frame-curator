@@ -100,9 +100,10 @@ docker build --platform linux/amd64 -f aura-sync-sidecar/Containerfile.jvm -t au
 Both images run as non-root uid/gid `10001`, use a one-shot `java -jar` entrypoint,
 and bake no secrets. The sidecar image defaults to `/staging`, `/state`, `/export`
 via `SIDECAR_STAGING_DIR`, `SIDECAR_STATE_DIR`, `SIDECAR_EXPORT_DIR`; sidecar state is
-`/state/sidecar/state.json`, the token cache defaults to `/state/sidecar/aura-token.json`,
-and results are `/state/results/<batchId>.json`. The curator image defaults to `/staging`
-and `/state/curator/state.json`.
+`/state/sidecar/state.json`, the run lock is `/state/sidecar/run.lock`, the token cache
+defaults to `/state/sidecar/aura-token.json`, and results are
+`/state/results/<batchId>.json`. The curator image defaults to `/staging` and
+`/state/curator/state.json`.
 
 ## Configuration
 
@@ -152,8 +153,8 @@ Sidecar defaults (from `aura-sync-sidecar/src/main/resources/application.propert
 | `SIDECAR_UPLOAD_MAX_ATTEMPTS` | `3` | Attempts per item on retryable failure |
 | `SIDECAR_UPLOAD_RETRY_BACKOFF_MS` | `2000,4000` | Retry backoff delays in milliseconds per retry; with default max attempts `3` the two reachable waits are `2 s` then `4 s` (configure `max-attempts=4` or a custom list to use a third `8 s` delay) |
 | `SIDECAR_CLEANUP_MIN_SUCCESS_RATIO` | `1.0` | Batch acceptance/cleanup threshold in `[0, 1]`; `0` disables cleanup and requires 100% acceptance |
-| `SIDECAR_PRESENTATION_LANDSCAPE` | `crop` | Aura presentation mode for landscape photos |
-| `SIDECAR_PRESENTATION_PORTRAIT` | `fit` | Aura presentation mode for portrait photos |
+| `SIDECAR_PRESENTATION_LANDSCAPE` | `crop` | Aura presentation mode for landscape photos (`crop` relies on Aura's default landscape crop; `fit` sends the full-image rect) |
+| `SIDECAR_PRESENTATION_PORTRAIT` | `fit` | Aura presentation mode for portrait photos (`fit` sends `0,0,<width>,<height>`; explicit `crop` uses an untested centered 4:3 rect) |
 | `AURA_API_BASE_URL` | `https://api.pushd.com/v5` | Unofficial Aura API base URL |
 | `AURA_USER_ID` | unset | Pre-provisioned Aura user ID (required for `aura-api` with login disabled) |
 | `AURA_AUTH_TOKEN` | unset | Pre-provisioned Aura auth token (required for `aura-api` with login disabled) |
@@ -169,7 +170,8 @@ Sidecar defaults (from `aura-sync-sidecar/src/main/resources/application.propert
 
 Secrets are supplied through environment variables or a local `chmod 600` `.env`
 file; never commit real secrets. `.env`, `.env.*`, key/PEM files, `secrets/`,
-`api-keys/`, runtime `data/`/`staging/` directories, state/token files and logs are
+`api-keys/`, runtime `data/`/`staging/` directories, state/token/lock files
+(`state.json`, `aura-token.json`, `run.lock`) and logs are
 ignored by both `.gitignore` and `.dockerignore` at the repository root and at nested
 paths, and no secrets are baked into images or
 `docker-compose.yml`. The Java processes read environment variables (not Docker
@@ -187,7 +189,7 @@ to the compose file):
 | Mount | Sidecar | Curator | Contents |
 | --- | --- | --- | --- |
 | `/staging` | read-only | read-write | `manifest.json` and `batches/<batchId>/...` |
-| `/state` | read-write | read-write | `/state/curator/state.json`, `/state/results/<batchId>.json`, `/state/sidecar/state.json`, `/state/sidecar/aura-token.json` |
+| `/state` | read-write | read-write | `/state/curator/state.json`, `/state/results/<batchId>.json`, `/state/sidecar/state.json`, `/state/sidecar/run.lock`, `/state/sidecar/aura-token.json` |
 | `/export` | read-write | not mounted | `/export/<batchId>/<asset>-<localId>.jpg` and `result.json` for manual export |
 
 The containers run as uid/gid `10001`, so prepare the host directories before the
@@ -336,8 +338,9 @@ fixtures only.
   succeeds/retries or an operator runs `--discard-open-batch`. Discard records the
   batch in curator state and writes/updates its result file as `discarded` (preserving
   existing items), so the sidecar exits `0` and stops retrying the abandoned manifest
-  even when curation creates no new batch. Partial Aura assets remain tracked and are
-  cleaned up when a later batch is accepted.
+  even when curation creates no new batch. Partial Aura assets—including assets whose
+  sink ID was created by `batch_update` before a later presentation/date step failed—remain
+  tracked and are cleaned up when a later batch is accepted.
 - Curator reconciles confirmed sidecar uploads into curator state/cooldown only for
   items with a `sinkAssetId`; staging alone does not mark uploads confirmed.
 - Cleanup removes only previously tracked Aura assets not in the accepted current
@@ -367,12 +370,18 @@ Exit codes:
 
 The Aura API adapter is implemented behind `UploadPort` and aligned with the completed
 manual Aura Aspen spike (`docs/spikes/aura-spike-results.md`). Observed adjustments
-include integer pixel `user_*_rect` crop/fit geometry (`0,0,<width>,<height>` for
-full-image fit and a centered 4:3 pixel crop for landscape), `batch_update` with
-integer `orientation=1` and `modified_at=null`, a separate
+include integer pixel `user_*_rect` crop/fit geometry: full-image fit sends
+`0,0,<width>,<height>` (spike-confirmed), landscape crop relies on Aura's default
+landscape crop without a `crop.json` request (spike D5), and an explicit centered 4:3
+rect for non-default portrait `crop` mode is an untested adapter design assumption (not
+exercised by the spike). Also observed: `batch_update` with integer `orientation=1` and
+`modified_at=null`, capture timestamps sent as UTC microseconds
+(`yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'`, spike T4) for both `batch_update` and a separate
 `POST /assets/update_taken_at_date.json` call after each successful upload so
 re-uploads with changed capture dates update `taken_at` (unwrapping its
-`{"asset": {...}, "analytics_optout": ...}` response), and cleanup via
+`{"asset": {...}, "analytics_optout": ...}` response); if that call or `crop.json`
+fails after `batch_update`, the failed outcome keeps the known `sinkAssetId` so the
+sidecar tracks the created asset for later cleanup. Cleanup uses
 `POST /frames/{frame_id}/remove_asset.json` with `asset_local_identifier`. SQS
 polling is not used; cleanup and inventory rely on tracked sidecar state rather than
 the frame's stale `num_assets` counter (listing requires `filter=all` per the spike).

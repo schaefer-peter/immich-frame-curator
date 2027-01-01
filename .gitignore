@@ -30,6 +30,8 @@ api-keys/
 # Runtime state
 state.json
 **/state.json
+**/aura-token.json
+**/run.lock
 *.db
 *.db-*
 staging/

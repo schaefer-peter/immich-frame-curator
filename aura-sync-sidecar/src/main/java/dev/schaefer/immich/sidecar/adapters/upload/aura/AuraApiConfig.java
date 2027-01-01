@@ -1,6 +1,7 @@
 package dev.schaefer.immich.sidecar.adapters.upload.aura;
 
 import dev.schaefer.immich.sidecar.config.SidecarConfig;
+import dev.schaefer.immich.sidecar.config.SidecarStateLayout;
 import dev.schaefer.immich.sidecar.domain.PresentationMode;
 import java.net.URI;
 import java.nio.file.Path;
@@ -140,11 +141,7 @@ public final class AuraApiConfig {
                 "SIDECAR_PRESENTATION_PORTRAIT");
         String cacheOverride = optionalText(aura.tokenCacheFile());
         Path tokenCacheFile = cacheOverride == null
-                ? Objects.requireNonNull(sidecarConfig.stateDir(), "stateDir")
-                        .toAbsolutePath()
-                        .normalize()
-                        .resolve("sidecar")
-                        .resolve("aura-token.json")
+                ? SidecarStateLayout.defaultTokenCacheFile(sidecarConfig.stateDir())
                 : Path.of(cacheOverride);
         return new AuraApiConfig(
                 aura.apiBaseUrl(),

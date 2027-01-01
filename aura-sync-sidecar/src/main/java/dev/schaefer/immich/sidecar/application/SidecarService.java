@@ -254,6 +254,7 @@ public class SidecarService {
                 }
                 anyUploadAttempted = true;
                 outcome = null;
+                String knownSinkAssetId = null;
                 while (true) {
                     attempts++;
                     try {
@@ -264,6 +265,9 @@ public class SidecarService {
                     } catch (RuntimeException failure) {
                         outcome = UploadOutcome.failed(ErrorMessages.message(failure));
                     }
+                    if (outcome.sinkAssetId() != null && !outcome.sinkAssetId().isBlank()) {
+                        knownSinkAssetId = outcome.sinkAssetId();
+                    }
                     if (outcome.status() != ItemStatus.FAILED
                             || !outcome.retryable()
                             || attempts >= settings.maxAttempts()) {
@@ -273,6 +277,15 @@ public class SidecarService {
                     if (backoffMs > 0) {
                         sleeper.sleep(backoffMs);
                     }
+                }
+                if (outcome.status() == ItemStatus.FAILED
+                        && (outcome.sinkAssetId() == null || outcome.sinkAssetId().isBlank())
+                        && knownSinkAssetId != null) {
+                    outcome = UploadOutcome.failedWithSinkAssetId(
+                            knownSinkAssetId,
+                            outcome.error(),
+                            outcome.attempts(),
+                            outcome.retryable());
                 }
             }
             Instant itemFinished = clock.instant();
@@ -285,9 +298,9 @@ public class SidecarService {
                     outcome.error(),
                     itemStarted,
                     itemFinished));
-            if ((outcome.status() == ItemStatus.UPLOADED || outcome.status() == ItemStatus.SKIPPED)
-                    && outcome.sinkAssetId() != null
-                    && !outcome.sinkAssetId().isBlank()) {
+            if (outcome.sinkAssetId() != null && !outcome.sinkAssetId().isBlank()) {
+                // Track known sink assets even when the item failed after batch_update created
+                // the asset, so failed/discarded batches can still be cleaned up later.
                 newlyTracked.add(trackedAsset(
                         manifest.batchId(),
                         item.assetId(),

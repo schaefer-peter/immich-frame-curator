@@ -2,6 +2,7 @@ package dev.schaefer.immich.sidecar.adapters.state;
 
 import dev.schaefer.immich.manifest.AtomicFiles;
 import dev.schaefer.immich.sidecar.config.SidecarConfig;
+import dev.schaefer.immich.sidecar.config.SidecarStateLayout;
 import dev.schaefer.immich.sidecar.domain.SidecarState;
 import dev.schaefer.immich.sidecar.ports.SidecarStateStore;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -16,9 +17,6 @@ import tools.jackson.databind.ObjectMapper;
 @ApplicationScoped
 public class JsonSidecarStateStore implements SidecarStateStore {
 
-    private static final String STATE_SUBDIRECTORY = "sidecar";
-    private static final String STATE_FILE = "state.json";
-
     private final Path stateFile;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -28,10 +26,7 @@ public class JsonSidecarStateStore implements SidecarStateStore {
     }
 
     public JsonSidecarStateStore(Path stateDir) {
-        Path normalized = Objects.requireNonNull(stateDir, "stateDir")
-                .toAbsolutePath()
-                .normalize();
-        this.stateFile = normalized.resolve(STATE_SUBDIRECTORY).resolve(STATE_FILE);
+        this.stateFile = SidecarStateLayout.stateFile(stateDir);
     }
 
     @Override

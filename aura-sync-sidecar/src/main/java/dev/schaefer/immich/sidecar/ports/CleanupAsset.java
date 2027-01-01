@@ -10,5 +10,8 @@ public record CleanupAsset(String sinkAssetId, String localIdentifier) {
         if (sinkAssetId == null || sinkAssetId.isBlank()) {
             throw new IllegalArgumentException("Cleanup sink asset ID must not be blank");
         }
+        if (localIdentifier == null || localIdentifier.isBlank()) {
+            throw new IllegalArgumentException("Cleanup local identifier must not be blank");
+        }
     }
 }
