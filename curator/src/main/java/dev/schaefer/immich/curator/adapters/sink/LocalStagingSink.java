@@ -1,6 +1,6 @@
 package dev.schaefer.immich.curator.adapters.sink;
 
-import dev.schaefer.immich.curator.adapters.fs.AtomicFiles;
+import dev.schaefer.immich.manifest.AtomicFiles;
 import dev.schaefer.immich.curator.config.CuratorConfig;
 import dev.schaefer.immich.curator.domain.FrameAsset;
 import dev.schaefer.immich.curator.domain.FrameBatch;
@@ -45,28 +45,57 @@ public class LocalStagingSink implements FrameSink {
     private final Path stagingDirectory;
     private final ObjectMapper objectMapper;
     private final ImmichAssetSource assetSource;
+    private final CleanupPolicy cleanupPolicy;
 
     @Inject
     public LocalStagingSink(
             CuratorConfig config,
             ObjectMapper objectMapper,
             ImmichAssetSource assetSource) {
-        this(config.stagingDir(), objectMapper, assetSource);
+        this(
+                config.stagingDir(),
+                objectMapper,
+                assetSource,
+                cleanupPolicy(config.cleanupPolicy()));
     }
 
     public LocalStagingSink(Path stagingDirectory, ObjectMapper objectMapper) {
-        this(stagingDirectory, objectMapper, () -> List.of());
+        this(stagingDirectory, objectMapper, () -> List.of(), CleanupPolicy.DEFAULT);
     }
 
     public LocalStagingSink(
             Path stagingDirectory,
             ObjectMapper objectMapper,
             ImmichAssetSource assetSource) {
+        this(stagingDirectory, objectMapper, assetSource, CleanupPolicy.DEFAULT);
+    }
+
+    public LocalStagingSink(
+            Path stagingDirectory,
+            ObjectMapper objectMapper,
+            ImmichAssetSource assetSource,
+            CleanupPolicy cleanupPolicy) {
         this.stagingDirectory = Objects.requireNonNull(stagingDirectory, "stagingDirectory")
                 .toAbsolutePath()
                 .normalize();
         this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper");
         this.assetSource = Objects.requireNonNull(assetSource, "assetSource");
+        this.cleanupPolicy = Objects.requireNonNull(cleanupPolicy, "cleanupPolicy");
+    }
+
+    public static CleanupPolicy cleanupPolicy(String configured) {
+        if (configured == null || configured.isBlank()) {
+            throw new IllegalArgumentException(
+                    "curator.cleanup-policy (CURATOR_CLEANUP_POLICY) must be replace-tracked or none");
+        }
+        try {
+            return CleanupPolicy.fromValue(configured.trim());
+        } catch (IllegalArgumentException failure) {
+            throw new IllegalArgumentException(
+                    "curator.cleanup-policy (CURATOR_CLEANUP_POLICY) must be replace-tracked or none; got: "
+                            + configured,
+                    failure);
+        }
     }
 
     @Override
@@ -152,7 +181,7 @@ public class LocalStagingSink implements FrameSink {
                 Manifest.SINK_ID,
                 false,
                 windowFor(batch, generatedAt),
-                CleanupPolicy.REPLACE_TRACKED,
+                cleanupPolicy,
                 items);
         try {
             new ManifestWriter(objectMapper).write(stagingDirectory, manifest);

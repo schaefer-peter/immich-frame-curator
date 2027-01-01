@@ -48,7 +48,7 @@ class SidecarQuarkusWiringTest {
         assertTrue(config.adapter().map(String::isBlank).orElse(true));
         assertEquals(2000, config.upload().delayBetweenAssetsMs());
         assertEquals(3, config.upload().maxAttempts());
-        assertEquals("2000,4000,8000", config.upload().retryBackoffMs());
+        assertEquals("2000,4000", config.upload().retryBackoffMs());
         assertEquals(1.0, config.cleanup().minSuccessRatio());
         assertEquals("crop", config.presentation().landscape());
         assertEquals("fit", config.presentation().portrait());

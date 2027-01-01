@@ -5,12 +5,12 @@ import com.drew.imaging.ImageProcessingException;
 import com.drew.metadata.Directory;
 import com.drew.metadata.Metadata;
 import com.drew.metadata.exif.ExifIFD0Directory;
+import dev.schaefer.immich.sidecar.domain.ExifOrientation;
 import dev.schaefer.immich.sidecar.domain.PreparedImage;
 import jakarta.enterprise.context.ApplicationScoped;
 import java.awt.Color;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
-import java.awt.geom.AffineTransform;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -59,10 +59,10 @@ public class ImagePreparer {
             throw new ImagePreparationException("Image file is empty");
         }
         BufferedImage source = decode(originalBytes);
-        int orientation = readExifOrientation(originalBytes);
+        ExifOrientation orientation = readExifOrientation(originalBytes);
         int sourceWidth = source.getWidth();
         int sourceHeight = source.getHeight();
-        boolean swapped = orientation >= 5;
+        boolean swapped = orientation.swapsDimensions();
         int orientedWidth = swapped ? sourceHeight : sourceWidth;
         int orientedHeight = swapped ? sourceWidth : sourceHeight;
         int targetWidth = orientedWidth;
@@ -90,7 +90,7 @@ public class ImagePreparer {
             graphics.setRenderingHint(
                     RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             graphics.scale(targetWidth / (double) orientedWidth, targetHeight / (double) orientedHeight);
-            graphics.transform(orientationTransform(orientation, sourceWidth, sourceHeight));
+            graphics.transform(orientation.transform(sourceWidth, sourceHeight));
             graphics.drawImage(source, 0, 0, null);
         } finally {
             graphics.dispose();
@@ -118,51 +118,21 @@ public class ImagePreparer {
         return new PreparedImage(jpeg, "image/jpeg", targetWidth, targetHeight);
     }
 
-    private static int readExifOrientation(byte[] bytes) {
+    private static ExifOrientation readExifOrientation(byte[] bytes) {
         try {
             Metadata metadata = ImageMetadataReader.readMetadata(new ByteArrayInputStream(bytes));
             for (Directory directory : metadata.getDirectories()) {
                 if (directory instanceof ExifIFD0Directory exif) {
                     Integer orientation = exif.getInteger(ExifIFD0Directory.TAG_ORIENTATION);
-                    if (orientation != null && orientation >= 1 && orientation <= 8) {
-                        return orientation;
+                    if (orientation != null) {
+                        return ExifOrientation.fromExifValue(orientation);
                     }
                 }
             }
         } catch (ImageProcessingException | IOException ignored) {
-            return 1;
+            return ExifOrientation.NORMAL;
         }
-        return 1;
-    }
-
-    private static AffineTransform orientationTransform(int orientation, int sourceWidth, int sourceHeight) {
-        int orientedWidth = orientation >= 5 ? sourceHeight : sourceWidth;
-        int orientedHeight = orientation >= 5 ? sourceWidth : sourceHeight;
-        return switch (orientation) {
-            case 2 -> translateAndScale(orientedWidth, 0, -1, 1);
-            case 3 -> translateAndRotate(orientedWidth, orientedHeight, Math.PI);
-            case 4 -> translateAndScale(0, orientedHeight, 1, -1);
-            case 5 -> new AffineTransform(0, 1, 1, 0, 0, 0);
-            case 6 -> translateAndRotate(orientedWidth, 0, Math.PI / 2);
-            case 7 -> new AffineTransform(0, -1, -1, 0, orientedWidth, orientedHeight);
-            case 8 -> translateAndRotate(0, orientedHeight, -Math.PI / 2);
-            default -> new AffineTransform();
-        };
-    }
-
-    private static AffineTransform translateAndScale(
-            double translateX, double translateY, double scaleX, double scaleY) {
-        AffineTransform transform = new AffineTransform();
-        transform.translate(translateX, translateY);
-        transform.scale(scaleX, scaleY);
-        return transform;
-    }
-
-    private static AffineTransform translateAndRotate(double translateX, double translateY, double radians) {
-        AffineTransform transform = new AffineTransform();
-        transform.translate(translateX, translateY);
-        transform.rotate(radians);
-        return transform;
+        return ExifOrientation.NORMAL;
     }
 
     private static BufferedImage decode(byte[] bytes) {

@@ -6,7 +6,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
-import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
@@ -18,7 +17,7 @@ import tools.jackson.databind.ObjectMapper;
 @ApplicationScoped
 public class ManifestWriter {
 
-    private static final String MANIFEST_FILE = "manifest.json";
+    private static final String MANIFEST_FILE = ManifestFiles.MANIFEST_FILE;
     private static final String TEMP_FILE = "manifest.json.tmp";
 
     private final ObjectMapper objectMapper;
@@ -43,7 +42,7 @@ public class ManifestWriter {
                     "Manifest sinkId must be " + Manifest.SINK_ID + ": " + manifest.sinkId());
         }
         Path base = stagingDir.toAbsolutePath().normalize();
-        validateStagedFiles(base, manifest);
+        ManifestValidator.validateStructure(base, manifest);
         Files.createDirectories(base);
         Path tempFile = base.resolve(TEMP_FILE);
         Path manifestFile = base.resolve(MANIFEST_FILE);
@@ -84,34 +83,5 @@ public class ManifestWriter {
             }
         }
         return HexFormat.of().formatHex(digest.digest());
-    }
-
-    private static void validateStagedFiles(Path base, Manifest manifest) {
-        for (ManifestItem item : manifest.items()) {
-            if (item == null) {
-                throw new IllegalArgumentException("Manifest item must not be null");
-            }
-            String stagedFile = item.stagedFile();
-            if (stagedFile == null || stagedFile.isBlank()) {
-                throw new IllegalArgumentException("stagedFile must not be blank");
-            }
-            if (stagedFile.contains("..")) {
-                throw new IllegalArgumentException("stagedFile must not contain '..': " + stagedFile);
-            }
-            Path relative;
-            try {
-                relative = Path.of(stagedFile);
-            } catch (InvalidPathException failure) {
-                throw new IllegalArgumentException("Invalid stagedFile: " + stagedFile, failure);
-            }
-            if (relative.isAbsolute()) {
-                throw new IllegalArgumentException("stagedFile must be relative: " + stagedFile);
-            }
-            Path resolved = base.resolve(relative).normalize();
-            if (!resolved.startsWith(base)) {
-                throw new IllegalArgumentException(
-                        "stagedFile resolves outside staging directory: " + stagedFile);
-            }
-        }
     }
 }

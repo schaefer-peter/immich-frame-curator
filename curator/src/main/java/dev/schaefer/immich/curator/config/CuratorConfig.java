@@ -65,4 +65,7 @@ public interface CuratorConfig {
 
     @WithDefault("1200")
     int preferredHeight();
+
+    @WithDefault("replace-tracked")
+    String cleanupPolicy();
 }

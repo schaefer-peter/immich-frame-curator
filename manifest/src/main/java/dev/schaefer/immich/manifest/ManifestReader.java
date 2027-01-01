@@ -4,7 +4,6 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import java.io.IOException;
 import java.nio.file.Files;
-import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.Objects;
 import tools.jackson.databind.JsonNode;
@@ -12,8 +11,6 @@ import tools.jackson.databind.ObjectMapper;
 
 @ApplicationScoped
 public class ManifestReader {
-
-    private static final String MANIFEST_FILE = "manifest.json";
 
     private final ObjectMapper objectMapper;
 
@@ -31,7 +28,7 @@ public class ManifestReader {
             throw new IllegalArgumentException("stagingDir must not be null");
         }
         Path base = stagingDir.toAbsolutePath().normalize();
-        Path manifestFile = base.resolve(MANIFEST_FILE);
+        Path manifestFile = base.resolve(ManifestFiles.MANIFEST_FILE);
         if (!Files.isRegularFile(manifestFile)) {
             throw new IllegalArgumentException("Manifest file does not exist: " + manifestFile);
         }
@@ -43,6 +40,23 @@ public class ManifestReader {
         }
         if (root == null || !root.isObject()) {
             throw new IllegalArgumentException("Manifest must be a JSON object");
+        }
+        requireStringField(root, "batchId", manifestFile);
+        requireStringField(root, "sinkId", manifestFile);
+        requireField(root, "generatedAt", manifestFile);
+        requireStringField(root, "cleanupPolicy", manifestFile);
+        JsonNode dryRunNode = root.get("dryRun");
+        if (dryRunNode == null || !dryRunNode.isBoolean()) {
+            throw new IllegalArgumentException("Manifest dryRun is required and must be a boolean");
+        }
+        JsonNode windowNode = root.get("window");
+        if (windowNode == null || !windowNode.isObject()) {
+            throw new IllegalArgumentException("Manifest window is required");
+        }
+        JsonNode referenceDateNode = windowNode.get("referenceDate");
+        if (referenceDateNode == null || !referenceDateNode.isString()
+                || referenceDateNode.asString().isBlank()) {
+            throw new IllegalArgumentException("Manifest window.referenceDate is required");
         }
         JsonNode itemsNode = root.get("items");
         if (itemsNode == null || !itemsNode.isArray()) {
@@ -57,65 +71,33 @@ public class ManifestReader {
         if (manifest == null) {
             throw new IllegalArgumentException("Manifest must not be null");
         }
-        if (manifest.schemaVersion() != Manifest.CURRENT_SCHEMA_VERSION) {
-            throw new IllegalArgumentException(
-                    "Unsupported manifest schemaVersion: " + manifest.schemaVersion());
-        }
-        if (isBlank(manifest.batchId())) {
-            throw new IllegalArgumentException("Manifest batchId must not be blank");
-        }
-        if (isBlank(manifest.sinkId())) {
-            throw new IllegalArgumentException("Manifest sinkId must not be blank");
-        }
-        if (!Manifest.SINK_ID.equals(manifest.sinkId())) {
-            throw new IllegalArgumentException(
-                    "Unsupported manifest sinkId: " + manifest.sinkId() + " (expected " + Manifest.SINK_ID + ")");
-        }
         if (manifest.dryRun()) {
             throw new IllegalArgumentException("Manifest dryRun must be false");
         }
-        if (manifest.cleanupPolicy() == null) {
-            throw new IllegalArgumentException("Manifest cleanupPolicy must not be null");
-        }
-        if (manifest.items() == null) {
-            throw new IllegalArgumentException("Manifest items must not be null");
-        }
+        ManifestValidator.validateStructure(base, manifest);
         for (ManifestItem item : manifest.items()) {
             validateItem(base, item);
         }
         return manifest;
     }
 
+    private static void requireField(JsonNode root, String field, Path manifestFile) {
+        JsonNode value = root.get(field);
+        if (value == null || value.isNull()) {
+            throw new IllegalArgumentException("Manifest " + field + " is required: " + manifestFile);
+        }
+    }
+
+    private static void requireStringField(JsonNode root, String field, Path manifestFile) {
+        JsonNode value = root.get(field);
+        if (value == null || !value.isString() || value.asString().isBlank()) {
+            throw new IllegalArgumentException(
+                    "Manifest " + field + " is required and must be non-blank: " + manifestFile);
+        }
+    }
+
     private static void validateItem(Path base, ManifestItem item) {
-        if (item == null) {
-            throw new IllegalArgumentException("Manifest item must not be null");
-        }
-        String stagedFile = item.stagedFile();
-        if (stagedFile == null || stagedFile.isBlank()) {
-            throw new IllegalArgumentException("Manifest item stagedFile must not be blank");
-        }
-        if (stagedFile.contains("..")) {
-            throw new IllegalArgumentException(
-                    "Manifest item stagedFile must not contain '..': " + stagedFile);
-        }
-        Path relative;
-        try {
-            relative = Path.of(stagedFile);
-        } catch (InvalidPathException failure) {
-            throw new IllegalArgumentException("Invalid stagedFile: " + stagedFile, failure);
-        }
-        if (relative.isAbsolute()) {
-            throw new IllegalArgumentException("Manifest item stagedFile must be relative: " + stagedFile);
-        }
-        Path resolved = base.resolve(relative).normalize();
-        if (!resolved.startsWith(base)) {
-            throw new IllegalArgumentException(
-                    "Manifest item stagedFile resolves outside staging directory: " + stagedFile);
-        }
-        if (!Files.isRegularFile(resolved)) {
-            throw new IllegalArgumentException(
-                    "Staged file does not exist or is not a regular file: " + resolved);
-        }
+        Path resolved = StagedFiles.resolveExistingFile(base, item.stagedFile());
         String actualHash;
         try {
             actualHash = ManifestWriter.sha256Hex(resolved);
@@ -123,11 +105,7 @@ public class ManifestReader {
             throw new IllegalArgumentException("Failed to hash staged file: " + resolved, failure);
         }
         if (item.sha256() == null || !item.sha256().equalsIgnoreCase(actualHash)) {
-            throw new IllegalArgumentException("SHA-256 mismatch for staged file: " + stagedFile);
+            throw new IllegalArgumentException("SHA-256 mismatch for staged file: " + item.stagedFile());
         }
-    }
-
-    private static boolean isBlank(String value) {
-        return value == null || value.isBlank();
     }
 }

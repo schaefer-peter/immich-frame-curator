@@ -1,4 +1,4 @@
-package dev.schaefer.immich.curator.adapters.fs;
+package dev.schaefer.immich.manifest;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;

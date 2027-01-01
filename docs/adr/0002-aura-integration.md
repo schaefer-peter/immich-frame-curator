@@ -11,7 +11,7 @@ Aura Frames Aspen (1600×1200, 4:3) has no official public upload API and no Jav
 
 The existing curator scaffold reads Immich metadata only and stages metadata through `FrameSink`. It does not download originals, and its staging output is not the schema the sidecar needs. The end-to-end integration closes that gap: the curator downloads selected originals into batch-scoped staging and writes an atomic manifest v1; a separate one-shot sidecar validates the handoff, prepares images, uploads them through an `UploadPort`, records per-batch results, and cleans up only explicitly tracked assets.
 
-Both applications run as one-shot container jobs orchestrated by a NAS cron wrapper, not as long-running daemons, watchers, or HTTP services. The Aura private API details must be proven against a real frame by a manual spike before the Java Aura adapter is built.
+Both applications run as one-shot container jobs orchestrated by a NAS cron wrapper, not as long-running daemons, watchers, or HTTP services. The Aura private API details were to be proven against a real frame by a manual spike before the Java Aura adapter was built. In this branch the Java Aura adapter has been implemented provisionally from the runbook's expected API shapes while the manual spike results remain pending human execution; it is live-gated and must not be treated as verified until the spike is completed and any deviations are folded back into the adapter.
 
 ### Relationship to ADR 0001
 
@@ -51,8 +51,8 @@ The handoff is filesystem-based and has one contract:
 - `/staging` is written by the curator and mounted read-only in the sidecar. Each batch uses a batch-scoped directory, with staged originals named from the Immich asset ID plus extension so collisions across batches are impossible; the original filename is manifest metadata only.
 - The manifest stays at schema version 1 and is written atomically. It records `batchId`, `sinkId` (`aura`), generation time, `dryRun = false`, seasonal window metadata, `cleanupPolicy` (`replace-tracked` by default, or `none`), and items with `stagedFile`, SHA-256 hash, capture timestamp/date, dimensions, and window metadata. `stagedFile` remains relative with no leading slash and no `..`.
 - The shared manifest reader validates schema version, required fields, `sinkId`, SHA-256 hashes, path traversal/relative paths, and refuses manifests marked as dry-run before any upload.
-- A writable `/state` volume holds curator state, sidecar state, and per-batch results under separate subdirectories. Manual export uses a separate writable `/export` volume.
-- Sidecar results are versioned per-batch files, not one mutable global result file. Batch statuses are `success`, `partial`, `failed`, `discarded`; item statuses are `uploaded`, `skipped`, `failed`. Results record `batchId`, sink asset IDs, local identifiers, errors, attempts, and timestamps.
+- A writable `/state` volume holds curator state (`/state/curator/state.json`), sidecar state (`/state/sidecar/state.json`, with the optional token cache at `/state/sidecar/aura-token.json`), and per-batch results (`/state/results/<batchId>.json`) under separate subdirectories. Manual export uses a separate writable `/export` volume.
+- Sidecar results are versioned per-batch files, not one mutable global result file. Batch statuses are `success`, `partial`, `failed`, `discarded`; item statuses are `uploaded`, `skipped`, `failed`. Results record `batchId`, sink asset IDs, local identifiers, errors, attempts, timestamps, and cleanup outcome (`cleanupStatus` `skipped`/`succeeded`/`failed` plus optional `cleanupError`; missing cleanup fields in older results parse as `skipped`/null).
 
 Staged files are input only and are never mutated by the sidecar. Per-batch results are the reconciliation and diagnostic surface for both the curator and the operator.
 
@@ -62,9 +62,9 @@ Staged files are input only and are never mutated by the sidecar. Per-batch resu
 
 `local_identifier` is deterministic per photo, derived from the sink ID and Immich asset ID (UUIDv5), so re-uploading the same photo updates the existing Aura asset instead of creating duplicates. `taken_at` is sent explicitly from the manifest's capture timestamp because Aura ignores EXIF dates in uploaded files.
 
-A missing result for the current manifest, or a result with status `partial` or `failed`, is an open batch. The curator refuses to create a new batch while one is open (exit code `3`). `--discard-open-batch` explicitly marks the current batch as `discarded` in curator state and permits a new batch; partial assets remain tracked in sidecar state and are cleaned up when a later batch is accepted.
+A missing result for the current manifest, or a result with status `partial` or `failed`, is an open batch. The curator refuses to create a new batch while one is open (exit code `3`). `--discard-open-batch` explicitly marks the current batch as `discarded` in curator state and writes or updates its per-batch result to `discarded`, preserving any existing items, so the sidecar exits `0` without re-uploading and stops retrying the abandoned manifest even when no new batch is created. It permits a new batch; partial assets remain tracked in sidecar state and are cleaned up when a later batch is accepted.
 
-The sidecar uploads sequentially with a small delay and bounded retry/backoff on 429, 5xx, and network errors (defaults: 2 s between assets, at most 3 attempts with 2 s / 4 s / 8 s backoff, configurable through environment). A permanent item failure stops the batch and writes a partial result rather than hammering the API. Parallel uploads are not used.
+The sidecar uploads sequentially with a small delay and bounded retry/backoff on 429, 5xx, and network errors (defaults: 2 s between assets, at most 3 attempts total with delays of 2 s and 4 s between the reachable attempts; the backoff list is configurable and a third 8 s delay becomes reachable only if the maximum attempts is raised to 4 or more). A permanent item failure stops the batch and writes a partial result rather than hammering the API. Parallel uploads are not used.
 
 ### Authentication, secrets, and frame safety
 
@@ -88,7 +88,7 @@ Old batch directories are pruned only after a successful result. Staging retenti
 
 Cleanup removes only previously tracked Aura assets that are not part of the accepted current batch. It never scans a frame, never bulk-clears, and never deletes manually added or untracked frame content. A cleanup policy of `none` disables replacement cleanup for that batch.
 
-`cleanup.min-success-ratio` is in `[0, 1]` with default `1.0`; `0` disables cleanup. `successRate = uploaded items / total items`, and the batch acceptance threshold is `ratio == 0 ? 1.0 : ratio`. A batch is closed when `successRate >= acceptanceThreshold`; otherwise it is `partial` and blocks the next curator run until retried. Cleanup runs only when `ratio > 0`, `successRate >= ratio`, and the batch is closed (accepted). If cleanup fails, tracking records are retained so cleanup can be retried safely on the next run.
+`cleanup.min-success-ratio` is in `[0, 1]` with default `1.0`; `0` disables cleanup. `successRate = uploaded items / total items`, and the batch acceptance threshold is `ratio == 0 ? 1.0 : ratio`. A batch is closed when `successRate >= acceptanceThreshold`; otherwise it is `partial` and blocks the next curator run until retried. Batch status and exit code follow upload acceptance only: cleanup failure does not downgrade an accepted `success` batch to `partial`. Cleanup runs only when the manifest policy is `replace-tracked`, `ratio > 0`, and the batch is accepted. Cleanup outcome is recorded in the batch result (`cleanupStatus`, `cleanupError`) and logged. If cleanup fails, unremoved tracking records are retained so the next sidecar run retries cleanup for the accepted batch without re-uploading and updates the result.
 
 ### Orchestration and exit codes
 
@@ -101,7 +101,7 @@ The wrapper treats exit code `3` as an expected skip, not a failure.
 
 ### Verification and testing
 
-A manual spike against the real Aspen using a community Python uploader validates login/token handling, upload, capture date via `taken_at`, idempotent re-upload via `local_identifier`, removal, and crop/fit before the Java Aura adapter is implemented. Spike findings may refine adapter details; see the [spike runbook](../spikes/aura-spike-runbook.md).
+A manual spike against the real Aspen using a community Python uploader validates login/token handling, upload, capture date via `taken_at`, idempotent re-upload via `local_identifier`, removal, and crop/fit. The Java Aura adapter implementation is provisional and live-gated pending completion of that manual spike; spike findings may refine adapter details. See the [spike runbook](../spikes/aura-spike-runbook.md); the spike results remain pending human execution.
 
 Automated tests use fakes and mocks only: fake `ImmichAssetSource` and `UploadPort`, contract tests between curator-written manifests and the sidecar manifest reader, file-based state/result tests in temporary directories, and thin mocked HTTP/S3 seams inside the Aura adapter. CI never uses live Aura credentials, real frames, live S3, or live Cognito.
 
@@ -114,4 +114,5 @@ Automated tests use fakes and mocks only: fake `ImmichAssetSource` and `UploadPo
 - The conservative success threshold and tracked-only cleanup protect manually added frame content and keep the previous batch intact when a new batch is partial, at the cost of requiring retry or `--discard-open-batch` before curation can proceed.
 - The unofficially documented Aura API remains a correctness and availability risk until the manual spike completes. The thin adapter and adapter selection limit the blast radius, but rate limits, auth token expiry/renewal, and endpoint behavior may still force adapter changes.
 - Sequential upload, retry/backoff, and image re-encoding add latency and CPU on the NAS, which is acceptable for scheduled one-shot runs.
+- Cleanup failures are visible in batch results and logs without making accepted uploads look partial; tracking retained after failure is retried on the next sidecar run.
 - Out of scope for this decision: an email-based Aura adapter, long-running sidecar daemon/watcher/HTTP trigger, forced immediate display, browser automation of the Aura web uploader, full EXIF preservation, videos/playlists/multi-frame orchestration beyond the allowlist, native-image or ARM builds, automatic adapter fallback, and live Aura/S3/Cognito tests in CI.

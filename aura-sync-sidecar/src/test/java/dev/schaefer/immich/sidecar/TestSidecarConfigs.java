@@ -209,7 +209,7 @@ final class TestSidecarConfigs {
 
                 @Override
                 public String retryBackoffMs() {
-                    return "2000,4000,8000";
+                    return "2000,4000";
                 }
             };
         }

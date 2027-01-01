@@ -97,7 +97,7 @@ public final class AuraApiConfig {
                     "Aura frame ID is not in the explicit frame allowlist (AURA_FRAME_ALLOWLIST); refusing to upload");
         }
         this.loginEnabled = loginEnabled;
-        this.email = trimToNull(email);
+        this.email = optionalText(email);
         this.password = password == null || password.isBlank() ? null : password;
         if (loginEnabled) {
             if (this.email == null || this.password == null) {
@@ -143,6 +143,7 @@ public final class AuraApiConfig {
                 ? Objects.requireNonNull(sidecarConfig.stateDir(), "stateDir")
                         .toAbsolutePath()
                         .normalize()
+                        .resolve("sidecar")
                         .resolve("aura-token.json")
                 : Path.of(cacheOverride);
         return new AuraApiConfig(
@@ -239,10 +240,6 @@ public final class AuraApiConfig {
 
     private static String optionalText(Optional<String> value) {
         return value == null ? null : optionalText(value.orElse(null));
-    }
-
-    private static String trimToNull(String value) {
-        return value == null || value.isBlank() ? null : value.trim();
     }
 
     private static String requireText(String value, String name) {

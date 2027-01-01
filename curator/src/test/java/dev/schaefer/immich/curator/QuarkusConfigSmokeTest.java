@@ -57,5 +57,6 @@ class QuarkusConfigSmokeTest {
         assertEquals(600, curatorConfig.minHeight().orElseThrow());
         assertEquals(1600, curatorConfig.preferredWidth());
         assertEquals(1200, curatorConfig.preferredHeight());
+        assertEquals("replace-tracked", curatorConfig.cleanupPolicy());
     }
 }

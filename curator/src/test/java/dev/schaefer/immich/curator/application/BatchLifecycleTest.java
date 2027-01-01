@@ -16,8 +16,9 @@ import dev.schaefer.immich.curator.ports.ImmichAssetSource;
 import dev.schaefer.immich.manifest.BatchResult;
 import dev.schaefer.immich.manifest.BatchResultItem;
 import dev.schaefer.immich.manifest.BatchStatus;
-import dev.schaefer.immich.manifest.ItemStatus;
+import dev.schaefer.immich.manifest.CleanupStatus;
 import dev.schaefer.immich.manifest.ManifestReader;
+import dev.schaefer.immich.manifest.ItemStatus;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -263,7 +264,7 @@ class BatchLifecycleTest {
                                         "boom",
                                         DAY1,
                                         UPLOADED_AT))));
-        Path sidecarState = tempDir.resolve("state/sidecar-state.json");
+        Path sidecarState = tempDir.resolve("state/sidecar/state.json");
         Files.createDirectories(sidecarState.getParent());
         String sidecarStateBefore = "{\"trackedAssets\":[\"aura-a\"]}";
         Files.writeString(sidecarState, sidecarStateBefore);
@@ -282,6 +283,13 @@ class BatchLifecycleTest {
                         && asset.sinkAssetId().equals("aura-a")));
         assertEquals(UPLOADED_AT, state.lastShownAt().get("asset-a"));
         assertEquals(sidecarStateBefore, Files.readString(sidecarState));
+        BatchResult discarded = fixture.findResult(batchId).orElseThrow();
+        assertEquals(BatchStatus.DISCARDED, discarded.status());
+        assertEquals(CleanupStatus.SKIPPED, discarded.cleanupStatus());
+        assertEquals(2, discarded.items().size());
+        assertEquals(ItemStatus.UPLOADED, discarded.items().get(0).status());
+        assertEquals("aura-a", discarded.items().get(0).sinkAssetId());
+        assertEquals(ItemStatus.FAILED, discarded.items().get(1).status());
 
         CuratorRunResult blockedOnNewBatch = fixture.service(DAY2, 1).run(false);
         assertTrue(blockedOnNewBatch.skippedDueToOpenBatch());
@@ -291,6 +299,26 @@ class BatchLifecycleTest {
         assertFalse(noOpDiscard.skippedDueToOpenBatch());
         assertTrue(noOpDiscard.dryRun());
         assertFalse(Files.exists(fixture.stateFile.resolveSibling("state.json.tmp")));
+    }
+
+    @Test
+    void discardOpenBatchWritesDiscardedResultEvenWhenNoResultExists() throws IOException {
+        Fixture fixture = fixture("asset-a");
+        fixture.service(DAY1, 1).run(false);
+        String batchId = manifestBatchId(fixture.stagingDir);
+        assertTrue(fixture.findResult(batchId).isEmpty());
+
+        CuratorRunResult result = fixture.service(DAY2, 1).run(false, false, true);
+
+        assertFalse(result.skippedDueToOpenBatch());
+        assertNotEquals(batchId, manifestBatchId(fixture.stagingDir));
+        BatchResult discarded = fixture.findResult(batchId).orElseThrow();
+        assertEquals(BatchStatus.DISCARDED, discarded.status());
+        assertEquals(CleanupStatus.SKIPPED, discarded.cleanupStatus());
+        assertTrue(discarded.startedAt() != null);
+        assertTrue(discarded.finishedAt() != null);
+        assertTrue(discarded.items().isEmpty());
+        assertTrue(fixture.stateStore.load().discardedBatchIds().contains(batchId));
     }
 
     @Test
@@ -406,6 +434,8 @@ class BatchLifecycleTest {
         assertTrue(Files.isDirectory(batches.resolve("old-1")));
         assertEquals(stateBefore, fixture.stateStore.load());
         assertEquals(stateJsonBefore, Files.readString(fixture.stateFile));
+        BatchResult resultAfterDryRun = fixture.findResult(batchId).orElseThrow();
+        assertEquals(BatchStatus.PARTIAL, resultAfterDryRun.status());
     }
 
     private Fixture fixture(String... assetIds) {
@@ -494,6 +524,11 @@ class BatchLifecycleTest {
             this.source = source;
             this.stateStore = stateStore;
             this.sink = sink;
+        }
+
+        private Optional<BatchResult> findResult(String batchId) {
+            return dev.schaefer.immich.manifest.BatchResultFiles.find(
+                    resultsDir, batchId, new ObjectMapper());
         }
 
         private SeasonalCuratorService service(Instant now, int retention) {

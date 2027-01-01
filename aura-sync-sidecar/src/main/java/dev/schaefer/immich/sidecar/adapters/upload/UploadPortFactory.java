@@ -14,9 +14,9 @@ import java.util.Optional;
 @ApplicationScoped
 public class UploadPortFactory {
 
-    public static final String AURA_API = "aura-api";
-    public static final String MANUAL_EXPORT = "manual-export";
-    public static final String DRY_RUN = "dry-run";
+    public static final String AURA_API = AuraApiUploadAdapter.NAME;
+    public static final String MANUAL_EXPORT = ManualExportUploadAdapter.NAME;
+    public static final String DRY_RUN = DryRunUploadAdapter.NAME;
 
     private static final String ALLOWED = AURA_API + ", " + MANUAL_EXPORT + ", " + DRY_RUN;
 
@@ -46,19 +46,40 @@ public class UploadPortFactory {
     }
 
     public UploadPort create(Optional<String> configuredAdapter) {
-        String adapter = configuredAdapter == null ? null : configuredAdapter.orElse(null);
-        if (adapter == null || adapter.isBlank()) {
-            throw new IllegalArgumentException(
-                    "Upload adapter must be configured explicitly via sidecar.adapter (SIDECAR_ADAPTER); "
-                            + "allowed values: " + ALLOWED);
-        }
-        return switch (adapter) {
+        AdapterKind kind = AdapterKind.parse(configuredAdapter, ALLOWED);
+        return switch (kind) {
             case DRY_RUN -> new DryRunUploadAdapter();
             case MANUAL_EXPORT -> new ManualExportUploadAdapter(exportDir);
             case AURA_API -> createAuraApi();
-            default -> throw new IllegalArgumentException(
-                    "Unsupported upload adapter '" + adapter + "'; allowed values: " + ALLOWED);
         };
+    }
+
+    private enum AdapterKind {
+        AURA_API(UploadPortFactory.AURA_API),
+        MANUAL_EXPORT(UploadPortFactory.MANUAL_EXPORT),
+        DRY_RUN(UploadPortFactory.DRY_RUN);
+
+        private final String id;
+
+        AdapterKind(String id) {
+            this.id = id;
+        }
+
+        private static AdapterKind parse(Optional<String> configuredAdapter, String allowed) {
+            String adapter = configuredAdapter == null ? null : configuredAdapter.orElse(null);
+            if (adapter == null || adapter.isBlank()) {
+                throw new IllegalArgumentException(
+                        "Upload adapter must be configured explicitly via sidecar.adapter (SIDECAR_ADAPTER); "
+                                + "allowed values: " + allowed);
+            }
+            for (AdapterKind kind : values()) {
+                if (kind.id.equals(adapter)) {
+                    return kind;
+                }
+            }
+            throw new IllegalArgumentException(
+                    "Unsupported upload adapter '" + adapter + "'; allowed values: " + allowed);
+        }
     }
 
     private UploadPort createAuraApi() {

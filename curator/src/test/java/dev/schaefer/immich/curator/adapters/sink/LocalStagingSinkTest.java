@@ -122,6 +122,32 @@ class LocalStagingSinkTest {
     }
 
     @Test
+    void writesConfiguredCleanupPolicyIntoManifest() throws IOException {
+        Path stagingDirectory = tempDir.resolve("staging");
+        FakeAssetSource source = new FakeAssetSource(Map.of("asset-a", bytes("image-a")), Set.of());
+        LocalStagingSink sink = new LocalStagingSink(
+                stagingDirectory, objectMapper, source, CleanupPolicy.NONE);
+        FrameBatch batch = new FrameBatch(
+                "batch-none", List.of(asset("asset-a", "a.jpg")), NOW, WINDOW);
+
+        sink.sync(batch, false, upload -> {
+        });
+
+        Manifest manifest = manifestReader.readAndValidate(stagingDirectory);
+        assertEquals(CleanupPolicy.NONE, manifest.cleanupPolicy());
+    }
+
+    @Test
+    void rejectsInvalidCleanupPolicyConfiguration() {
+        IllegalArgumentException failure = assertThrows(
+                IllegalArgumentException.class,
+                () -> LocalStagingSink.cleanupPolicy("tracked-only"));
+        assertTrue(failure.getMessage().contains("CURATOR_CLEANUP_POLICY"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("replace-tracked"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("none"), failure.getMessage());
+    }
+
+    @Test
     void stagesEachBatchInItsOwnDirectoryWithoutOverwritingPreviousBatch() throws IOException {
         Path stagingDirectory = tempDir.resolve("staging");
         FakeAssetSource source = new FakeAssetSource(
@@ -157,9 +183,9 @@ class LocalStagingSinkTest {
         FrameBatch batch = new FrameBatch(
                 "collision-batch",
                 List.of(
-                        new FrameAsset("a/b", "../../evil.JPG", CAPTURED_AT, null, null, CAPTURE_DATE),
-                        new FrameAsset("a?b", "../../other.jpg", CAPTURED_AT, null, null, CAPTURE_DATE),
-                        new FrameAsset("../escape", "noextension", CAPTURED_AT, null, null, CAPTURE_DATE)),
+                        new FrameAsset("a/b", "../../evil.JPG", CAPTURED_AT, 4000, 3000, CAPTURE_DATE),
+                        new FrameAsset("a?b", "../../other.jpg", CAPTURED_AT, 4000, 3000, CAPTURE_DATE),
+                        new FrameAsset("../escape", "noextension", CAPTURED_AT, 4000, 3000, CAPTURE_DATE)),
                 NOW,
                 WINDOW);
 
