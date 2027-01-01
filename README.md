@@ -87,48 +87,68 @@ Local dedicated-model review is the primary review gate. GitHub AI review is
 opt-in only and never runs automatically on pull request events. Start it for a
 pull request by one of:
 
-- Commenting exactly `/ai-review` on the pull request, optionally followed by a
-  space and arguments (for example `/ai-review focus on concurrency`). Similar
-  commands such as `/ai-reviewer` are ignored (the script also validates the
-  exact command, allowing any whitespace separator). Only `OWNER`, `MEMBER`, or
-  `COLLABORATOR` comments trigger it.
+- Commenting `/ai-review` (case-insensitive), optionally followed by a single
+  space and arguments (for example `/ai-review focus on concurrency`). The
+  workflow and script enforce the same contract: exact `/ai-review` or
+  `/ai-review <arguments>`; newline/tab separators, leading whitespace, and
+  similar commands such as `/ai-reviewer` are ignored. Only `OWNER`, `MEMBER`,
+  or `COLLABORATOR` comments trigger it (`MEMBER` does not necessarily imply
+  repository write access).
 - Adding the `ai-review` label to a non-draft pull request whose head branch is
-  in this repository (Dependabot pull requests are skipped). Re-running via the
-  label requires removing the `ai-review` label and adding it again, since the
-  workflow only listens for the `labeled` event.
+  in this repository (fork and Dependabot pull requests are skipped on this
+  path). Re-running via the label requires removing the `ai-review` label and
+  adding it again, since the workflow only listens for the `labeled` event.
 - Running the `AI Code Review` workflow manually from the Actions tab with the
   required `pr_number` input.
 
-The workflow checks out `.github/scripts` from the base/default branch only, so
-no pull request code is executed, and it updates one marked PR comment rather
-than posting a new comment on every run (comment lookup is paginated so busy
-pull requests do not get duplicate marked comments). It uses least-privilege
-permissions: `contents: read` and `pull-requests: write` (no `issues: write`).
-Concurrency is scoped to the `review` job so unrelated comments or labels do not
-cancel an active review.
+The comment and manual `workflow_dispatch` paths intentionally may review fork
+and Dependabot pull requests when triggered by an authorized user; only the
+label path excludes them. The workflow always checks out `.github/scripts` from
+the base/default branch only, so no pull request code is executed, and it
+updates one marked PR comment rather than posting a new comment on every run
+(comment lookup is paginated so busy pull requests do not get duplicate marked
+comments). It uses least-privilege permissions: `contents: read` and
+`pull-requests: write` (enough to read PR metadata/diff and post or update the
+review comment without `contents: write` or `issues: write`). Concurrency is
+scoped to the `review` job so unrelated comments or labels do not cancel an
+active review.
 
 Binary and generated files are filtered out. The remaining diff is split into
 file-boundary chunks of at most `MAX_DIFF_CHARS` (default `80000`); chunks
-continued from an oversized file repeat the file header and current hunk header,
-and that context counts against the chunk limit (a limit too small to fit the
-context fails clearly). Every chunk up to `MAX_REVIEW_CHUNKS` (default `15`,
-about 1.2M characters at the default chunk size) is reviewed without silent
-truncation. If a diff exceeds that cap, the comment is explicitly marked as a
-partial review and states how many chunks/characters were not reviewed. If an
-individual chunk fails, completed chunks are still published and marked partial
-with the failed chunk indices listed; if all chunks fail or publishing fails,
-the workflow fails clearly. GitHub comment bodies are limited to 65,536
-characters; longer reviews are truncated in the PR comment with a notice and the
-complete review is written to the workflow job summary. The PR head commit is
-re-checked after fetching the diff (retrying once if the head moved) so the
-comment SHA matches the reviewed diff. Pull requests whose diff exceeds GitHub's
-own diff API limits (300 files or 20,000 lines) cannot be fetched through the
-diff media type; the workflow then fails with an actionable message pointing to
-the local review instead. Required secret: `OPENROUTER_API_KEY`; optional
-repository variables: `OPENROUTER_MODEL` (default `anthropic/claude-haiku-5.5`),
-`OPENROUTER_MAX_TOKENS` (default `8000`), `MAX_DIFF_CHARS`, and
-`MAX_REVIEW_CHUNKS`. The CI `scripts` job runs the review script unit tests:
-`python3 -m unittest discover -s .github/scripts -p 'test_*.py'`.
+continued from an oversized file start with an explicit continuation marker and
+repeat the file header and current hunk header (the `@@` line numbers refer to
+the original file positions, and the prompt tells the model so), and that
+context counts against the chunk limit (a limit too small to fit the context
+fails clearly). Every chunk up to `MAX_REVIEW_CHUNKS` (default `15`, about 1.2M
+characters at the default chunk size) is reviewed without silent truncation.
+If a diff exceeds that cap, the comment is explicitly marked as a partial
+review and states how many chunks/characters were not reviewed. If an
+individual chunk fails, completed chunks are still published and marked
+partial with the failed chunk indices listed; the PR comment shows only a short
+safe status (for example `OpenRouter request failed (HTTP 401)` or `unexpected
+review error`), while full provider/account diagnostics are written to stderr
+and the workflow job summary. OpenRouter HTTP 401/402/403 failures are treated
+as fatal and abort all remaining chunks immediately. An overall
+`REVIEW_DEADLINE_SECONDS` deadline (default `3300`, under the 60-minute job
+timeout) is checked before each chunk; once it expires, remaining chunks are
+marked as timed out, completed chunks are published as a partial review, and
+the run exits non-zero. A published partial review with any failed or skipped
+chunk also exits non-zero so the workflow is not green. If all chunks fail or
+publishing fails, the workflow fails clearly without posting. GitHub comment
+bodies are limited to 65,536 characters; longer reviews are truncated in the
+PR comment (closing any open Markdown code fence before the truncation notice
+and footer) with a notice, and the complete review is written to the workflow
+job summary. The PR head SHA is always the live head verified around the diff
+fetch (retrying once if the head moved; stale event payload SHAs are never
+used) so the comment SHA matches the reviewed diff. Pull requests whose diff
+exceeds GitHub's own diff API limits (300 files or 20,000 lines) cannot be
+fetched through the diff media type; the workflow then fails with an
+actionable message pointing to the local review instead. Required secret:
+`OPENROUTER_API_KEY`; optional repository variables: `OPENROUTER_MODEL`
+(default `anthropic/claude-haiku-5.5`), `OPENROUTER_MAX_TOKENS` (default
+`8000`), `MAX_DIFF_CHARS`, `MAX_REVIEW_CHUNKS`, and
+`REVIEW_DEADLINE_SECONDS`. The CI `scripts` job runs the review script unit
+tests: `python3 -m unittest discover -s .github/scripts -p 'test_*.py'`.
 
 ## Container images
 

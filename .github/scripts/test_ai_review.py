@@ -117,22 +117,40 @@ class EnvTestCase(unittest.TestCase):
         env.update(overrides)
         return env
 
-    def run_main(self, env: dict, github: FakeGitHub, review_side_effect):
+    def run_main(
+        self,
+        env: dict,
+        github: FakeGitHub,
+        review_side_effect,
+        *,
+        monotonic=None,
+    ):
         summaries: list[str] = []
+        stderr = io.StringIO()
         review_mock = mock.Mock(side_effect=review_side_effect)
-        with mock.patch.dict(os.environ, env, clear=True):
-            with mock.patch.object(ai_review, "github_json", side_effect=github.github_json):
-                with mock.patch.object(
-                    ai_review, "github_request", side_effect=github.github_request
-                ):
+        monotonic_patch = (
+            mock.patch.object(ai_review.time, "monotonic", side_effect=monotonic)
+            if monotonic is not None
+            else contextlib.nullcontext()
+        )
+        try:
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch.object(ai_review, "github_json", side_effect=github.github_json):
                     with mock.patch.object(
-                        ai_review, "review_with_openrouter", review_mock
+                        ai_review, "github_request", side_effect=github.github_request
                     ):
                         with mock.patch.object(
-                            ai_review, "write_summary", side_effect=summaries.append
+                            ai_review, "review_with_openrouter", review_mock
                         ):
-                            with contextlib.redirect_stdout(io.StringIO()):
-                                result = ai_review.main()
+                            with mock.patch.object(
+                                ai_review, "write_summary", side_effect=summaries.append
+                            ):
+                                with monotonic_patch:
+                                    with contextlib.redirect_stdout(io.StringIO()):
+                                        with contextlib.redirect_stderr(stderr):
+                                            result = ai_review.main()
+        finally:
+            self.stderr_output = stderr.getvalue()
         return result, review_mock, summaries
 
 
@@ -215,11 +233,19 @@ class ChunkingTests(unittest.TestCase):
         for chunk in chunks:
             self.assertLessEqual(len(chunk), limit)
             self.assertTrue(chunk.endswith("\n"))
-        # Every continuation starts with the file header and active hunk, then
-        # resumes on a complete line boundary.
+        # Every continuation starts with the continuation marker, file header
+        # and active hunk, then resumes on a complete line boundary.
+        self.assertIn("continuation", ai_review.CONTINUATION_MARKER.lower())
         for chunk in chunks[1:]:
-            self.assertTrue(chunk.startswith(header + hunk))
-            self.assertTrue(chunk[len(header + hunk):].startswith("+line "))
+            self.assertTrue(
+                chunk.startswith(ai_review.CONTINUATION_MARKER + header + hunk)
+            )
+            self.assertEqual(ai_review.files_in_chunk(chunk), [path])
+            self.assertTrue(
+                chunk[len(ai_review.CONTINUATION_MARKER + header + hunk):].startswith(
+                    "+line "
+                )
+            )
         payload_lines = [line for line in section.splitlines() if line.startswith("+line ")]
         recovered = []
         for chunk in chunks:
@@ -231,14 +257,18 @@ class ChunkingTests(unittest.TestCase):
     def test_oversized_single_line_is_hard_split_without_loss(self):
         header = "diff --git a/x b/x\n"
         section = header + "+" + "a" * 500 + "\n"
-        chunks = ai_review.split_section(section, 60)
+        limit = 140
+        chunks = ai_review.split_section(section, limit)
         recovered = chunks[0]
+        continuation_prefix = ai_review.CONTINUATION_MARKER + header
         for chunk in chunks[1:]:
-            self.assertTrue(chunk.startswith(header))
-            recovered += chunk[len(header):]
+            self.assertTrue(chunk.startswith(continuation_prefix))
+            self.assertIn(ai_review.CONTINUATION_MARKER.strip(), chunk)
+            self.assertEqual(ai_review.files_in_chunk(chunk), ["x"])
+            recovered += chunk[len(continuation_prefix):]
         self.assertEqual(recovered, section)
         for chunk in chunks:
-            self.assertLessEqual(len(chunk), 60)
+            self.assertLessEqual(len(chunk), limit)
             self.assertTrue(chunk)
 
     def test_invalid_limits_are_rejected(self):
@@ -273,8 +303,11 @@ class ChunkingTests(unittest.TestCase):
             self.assertEqual(ai_review.files_in_chunk(chunk), [path])
         for chunk in chunks[1:]:
             lines = chunk.splitlines()
-            self.assertEqual(lines[0], f"diff --git a/{path} b/{path}")
-            self.assertTrue(lines[1].startswith("@@ "))
+            self.assertEqual(lines[0], ai_review.CONTINUATION_MARKER.strip())
+            self.assertIn("continuation", lines[0].lower())
+            self.assertEqual(lines[1], f"diff --git a/{path} b/{path}")
+            self.assertTrue(lines[2].startswith("@@ "))
+            self.assertEqual(ai_review.files_in_chunk(chunk), [path])
         payload_lines = [
             line for line in section.splitlines() if line.startswith("+first") or line.startswith("+second")
         ]
@@ -323,19 +356,28 @@ class CommentFlowTests(EnvTestCase):
         self.assertEqual(len(summaries), 1)
         self.assertIn("Single review", summaries[0])
 
-    def test_explicit_head_sha_overrides_pull_api_sha(self):
+    def test_stale_pr_head_sha_env_is_ignored_in_favor_of_verified_live_head(self):
         pull = make_pull(sha="1111111111111111111111111111111111111111")
         diff = make_diff(["docs/a.md"])
         github = FakeGitHub(pull, diff)
 
-        self.run_main(
+        result, _, _ = self.run_main(
             self.base_env(PR_HEAD_SHA="2222222222222222222222222222222222222222"),
             github,
             ["## Summary\nok"],
         )
 
-        self.assertIn("`222222222222`", github.posted_body)
-        self.assertNotIn("`111111111111`", github.posted_body)
+        self.assertEqual(result, 0)
+        self.assertIn("`111111111111`", github.posted_body)
+        self.assertNotIn("`222222222222`", github.posted_body)
+        self.assertFalse(hasattr(ai_review, "resolve_head_sha"))
+        self.assertNotIn("PR_HEAD_SHA", Path(ai_review.__file__).read_text(encoding="utf-8"))
+        workflow = (
+            Path(ai_review.__file__).resolve().parents[1]
+            / "workflows"
+            / "ai-review.yml"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("PR_HEAD_SHA", workflow)
 
     def test_updates_existing_bot_comment_with_same_marker(self):
         pull = make_pull()
@@ -478,6 +520,8 @@ class CommentFlowTests(EnvTestCase):
             self.assertEqual(call.kwargs["chunk_files"], [path])
             self.assertIn(f"diff --git a/{path} b/{path}", chunk)
             self.assertIn("@@ ", chunk)
+        for chunk in expected_chunks[1:]:
+            self.assertIn(ai_review.CONTINUATION_MARKER.strip(), chunk)
         body = github.posted_body
         self.assertEqual(body.count(f"**Files:** `{path}`"), len(expected_chunks))
         self.assertIn("**Coverage:** reviewed the full filtered diff", body)
@@ -517,33 +561,180 @@ class CommentFlowTests(EnvTestCase):
             self.assertIn(f"END_OF_FULL_REVIEW_{index}", summary)
         self.assertNotIn(f"END_OF_FULL_REVIEW_{len(expected_chunks)}", body)
 
-    def test_middle_chunk_failure_publishes_completed_chunks_marked_partial(self):
+    def test_middle_chunk_failure_publishes_sanitized_partial_comment_then_fails(self):
         paths = [f"src/File{i}.java" for i in range(3)]
         diff = make_diff(paths)
         sections = ai_review.split_diff_sections(diff)
         max_chars = max(len(section) for section in sections)
         github = FakeGitHub(make_pull(), diff)
+        sentinel = "provider-account-detail-SENTINEL-123"
 
-        result, review_mock, summaries = self.run_main(
-            self.base_env(MAX_DIFF_CHARS=str(max_chars)),
-            github,
-            ["review 1", RuntimeError("upstream boom"), "review 3"],
-        )
+        with self.assertRaises(RuntimeError) as context:
+            self.run_main(
+                self.base_env(MAX_DIFF_CHARS=str(max_chars)),
+                github,
+                ["review 1", RuntimeError(f"upstream boom: {sentinel}"), "review 3"],
+            )
 
-        self.assertEqual(result, 0)
-        self.assertEqual(review_mock.call_count, 3)
         body = github.posted_body
         self.assertIsNotNone(body)
         self.assertIn("review 1", body)
         self.assertIn("review 3", body)
         self.assertIn("**Partial review:**", body)
         self.assertIn("chunk(s) 2 of 3", body)
-        self.assertIn("upstream boom", body)
+        self.assertIn("unexpected review error", body)
+        self.assertNotIn(sentinel, body)
+        self.assertNotIn(sentinel, str(context.exception))
         self.assertIn("### Chunk 1/3", body)
         self.assertIn("### Chunk 2/3", body)
         self.assertIn("### Chunk 3/3", body)
-        self.assertIn("**Partial review:**", summaries[0])
-        self.assertIn("upstream boom", summaries[0])
+        self.assertIn(sentinel, self.stderr_output)
+
+    def test_partial_failure_diagnostics_are_logged_not_published(self):
+        paths = [f"src/File{i}.java" for i in range(3)]
+        diff = make_diff(paths)
+        sections = ai_review.split_diff_sections(diff)
+        max_chars = max(len(section) for section in sections)
+        github = FakeGitHub(make_pull(), diff)
+        sentinel = "provider-account-detail-SENTINEL-456"
+
+        # Capture summaries even though main raises after publishing.
+        summaries: list[str] = []
+        review_mock = mock.Mock(
+            side_effect=["review 1", RuntimeError(f"upstream boom {sentinel}"), "review 3"]
+        )
+        with mock.patch.dict(
+            os.environ,
+            self.base_env(MAX_DIFF_CHARS=str(max_chars)),
+            clear=True,
+        ):
+            with mock.patch.object(ai_review, "github_json", side_effect=github.github_json):
+                with mock.patch.object(
+                    ai_review, "github_request", side_effect=github.github_request
+                ):
+                    with mock.patch.object(
+                        ai_review, "review_with_openrouter", review_mock
+                    ):
+                        with mock.patch.object(
+                            ai_review, "write_summary", side_effect=summaries.append
+                        ):
+                            with contextlib.redirect_stdout(io.StringIO()):
+                                with contextlib.redirect_stderr(
+                                    stderr := io.StringIO()
+                                ):
+                                    with self.assertRaises(RuntimeError):
+                                        ai_review.main()
+
+        self.assertEqual(review_mock.call_count, 3)
+        body = github.posted_body
+        self.assertIsNotNone(body)
+        self.assertNotIn(sentinel, body)
+        self.assertIn("unexpected review error", body)
+        self.assertIn(sentinel, stderr.getvalue())
+        self.assertTrue(any(sentinel in summary for summary in summaries))
+
+    def test_fatal_openrouter_error_aborts_remaining_chunks(self):
+        paths = [f"src/File{i}.java" for i in range(3)]
+        diff = make_diff(paths)
+        sections = ai_review.split_diff_sections(diff)
+        max_chars = max(len(section) for section in sections)
+        github = FakeGitHub(make_pull(), diff)
+        fatal = ai_review.OpenRouterFatalError(
+            "OpenRouter request failed with HTTP 401: invalid key SENTINEL-KEY",
+            status=401,
+        )
+        calls = []
+
+        def review_side_effect(*args, **kwargs):
+            calls.append(kwargs.get("chunk_index"))
+            if len(calls) == 1:
+                raise fatal
+            return "should not be called"
+
+        with self.assertRaises(RuntimeError) as context:
+            self.run_main(
+                self.base_env(MAX_DIFF_CHARS=str(max_chars)),
+                github,
+                review_side_effect,
+            )
+
+        self.assertEqual(calls, [1])
+        self.assertIsNone(github.posted_body)
+        self.assertIsNone(github.patched_body)
+        self.assertIn("HTTP 401", str(context.exception))
+
+    def test_fatal_chunk_after_success_publishes_partial_and_exits_nonzero(self):
+        paths = [f"src/File{i}.java" for i in range(3)]
+        diff = make_diff(paths)
+        sections = ai_review.split_diff_sections(diff)
+        max_chars = max(len(section) for section in sections)
+        github = FakeGitHub(make_pull(), diff)
+        fatal = ai_review.OpenRouterFatalError(
+            "OpenRouter request failed with HTTP 402: quota SENTINEL-QUOTA",
+            status=402,
+        )
+        calls = []
+
+        def review_side_effect(*args, **kwargs):
+            calls.append(kwargs.get("chunk_index"))
+            if len(calls) == 1:
+                return "review 1"
+            raise fatal
+
+        with self.assertRaises(RuntimeError):
+            self.run_main(
+                self.base_env(MAX_DIFF_CHARS=str(max_chars)),
+                github,
+                review_side_effect,
+            )
+
+        self.assertEqual(calls, [1, 2])
+        body = github.posted_body
+        self.assertIsNotNone(body)
+        self.assertIn("review 1", body)
+        self.assertIn("HTTP 402", body)
+        self.assertNotIn("SENTINEL-QUOTA", body)
+        self.assertIn("### Chunk 3/3", body)
+        self.assertIn("skipped", body.lower())
+        self.assertIn("SENTINEL-QUOTA", self.stderr_output)
+
+    def test_review_deadline_after_first_chunk_publishes_partial_with_timeouts(self):
+        paths = [f"src/File{i}.java" for i in range(3)]
+        diff = make_diff(paths)
+        sections = ai_review.split_diff_sections(diff)
+        max_chars = max(len(section) for section in sections)
+        github = FakeGitHub(make_pull(), diff)
+
+        with self.assertRaises(RuntimeError):
+            self.run_main(
+                self.base_env(
+                    MAX_DIFF_CHARS=str(max_chars),
+                    REVIEW_DEADLINE_SECONDS="300",
+                ),
+                github,
+                ["review 1", "should not run", "should not run"],
+                monotonic=[0, 1, 400],
+            )
+
+        body = github.posted_body
+        self.assertIsNotNone(body)
+        self.assertIn("review 1", body)
+        self.assertIn("### Chunk 2/3", body)
+        self.assertIn("### Chunk 3/3", body)
+        self.assertEqual(body.count("review deadline exceeded"), 2)
+        self.assertNotIn("should not run", body)
+        self.assertIn("**Partial review:**", body)
+        self.assertIn("chunk(s) 2, 3 of 3", body)
+
+    def test_review_deadline_env_default_is_under_job_timeout(self):
+        self.assertEqual(ai_review.DEFAULT_REVIEW_DEADLINE_SECONDS, 3300)
+        github = FakeGitHub(make_pull(), make_diff(["docs/a.md"]))
+        with self.assertRaises(RuntimeError):
+            self.run_main(
+                self.base_env(REVIEW_DEADLINE_SECONDS="not-a-number"),
+                github,
+                ["review"],
+            )
 
     def test_comment_publish_failure_fails_clearly(self):
         class PublishFailingGitHub(FakeGitHub):
@@ -583,15 +774,6 @@ class CommentFlowTests(EnvTestCase):
         self.assertIn("boom 2", message)
         self.assertIsNone(github.posted_body)
         self.assertIsNone(github.patched_body)
-
-    def test_blank_head_sha_env_falls_back_to_api(self):
-        self.assertEqual(
-            ai_review.resolve_head_sha("   ", make_pull(sha="feedface1234")),
-            "feedface1234",
-        )
-        self.assertEqual(ai_review.resolve_head_sha(None, make_pull(sha="feedface1234")), "feedface1234")
-        self.assertEqual(ai_review.resolve_head_sha("cafebabe", make_pull()), "cafebabe")
-        self.assertEqual(ai_review.resolve_head_sha("", {"head": {}}), "")
 
     def test_head_change_during_diff_fetch_retries_once_and_uses_new_sha(self):
         new_sha = "b" * 40
@@ -649,13 +831,13 @@ class CommentFlowTests(EnvTestCase):
         self.assertIsNone(github.patched_body)
         self.assertIn("skipped", summaries[0].lower())
 
-    def test_issue_comment_command_with_whitespace_or_arguments_runs_review(self):
+    def test_issue_comment_command_with_space_arguments_runs_review(self):
         github = FakeGitHub(make_pull(), make_diff(["docs/a.md"]))
 
         result, review_mock, _ = self.run_main(
             self.base_env(
                 EVENT_NAME="issue_comment",
-                PR_COMMENT_BODY="/ai-review\nfocus on tests",
+                PR_COMMENT_BODY="/ai-review focus on tests",
             ),
             github,
             ["review result"],
@@ -664,6 +846,39 @@ class CommentFlowTests(EnvTestCase):
         self.assertEqual(result, 0)
         self.assertEqual(review_mock.call_count, 1)
         self.assertIsNotNone(github.posted_body)
+
+    def test_issue_comment_uppercase_command_runs_review(self):
+        github = FakeGitHub(make_pull(), make_diff(["docs/a.md"]))
+
+        result, review_mock, _ = self.run_main(
+            self.base_env(
+                EVENT_NAME="issue_comment",
+                PR_COMMENT_BODY="/AI-REVIEW focus on tests",
+            ),
+            github,
+            ["review result"],
+        )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(review_mock.call_count, 1)
+        self.assertIsNotNone(github.posted_body)
+
+    def test_issue_comment_command_with_newline_or_tab_is_skipped(self):
+        for body in ("/ai-review\nfocus on tests", "/ai-review\tfocus", "/ai-review\n"):
+            with self.subTest(body=body):
+                github = FakeGitHub(make_pull(), make_diff(["docs/a.md"]))
+                result, review_mock, summaries = self.run_main(
+                    self.base_env(
+                        EVENT_NAME="issue_comment",
+                        PR_COMMENT_BODY=body,
+                    ),
+                    github,
+                    ["should not run"],
+                )
+                self.assertEqual(result, 0)
+                self.assertEqual(review_mock.call_count, 0)
+                self.assertIsNone(github.posted_body)
+                self.assertIn("skipped", summaries[0].lower())
 
     def test_invalid_pr_number_and_chunk_cap_are_rejected(self):
         github = FakeGitHub(make_pull(), make_diff(["a.txt"]))
@@ -675,32 +890,88 @@ class CommentFlowTests(EnvTestCase):
             self.run_main(self.base_env(MAX_DIFF_CHARS="nope"), github, ["x"])
 
 
+class BuildCommentTruncationTests(unittest.TestCase):
+    def test_truncation_closes_open_backtick_fence_before_notice_and_footer(self):
+        review = "## Summary\n\n```java\n" + "".join(f"+line {i}\n" for i in range(500))
+        body = ai_review.build_comment(
+            "test/model", review, "abcdef123456", max_chars=500
+        )
+
+        self.assertLessEqual(len(body), 500)
+        self.assertTrue(body.startswith(ai_review.COMMENT_MARKER))
+        self.assertIn("Review truncated", body)
+        self.assertIn("workflow job summary", body)
+        self.assertIn("Automated review generated via OpenRouter", body)
+        before_notice = body.split("Review truncated", 1)[0]
+        self.assertEqual(before_notice.count("```"), 2)
+        self.assertEqual(body.count("```"), 2)
+
+    def test_truncation_closes_open_tilde_fence_before_notice_and_footer(self):
+        review = "~~~python\n" + "x" * 2000
+        body = ai_review.build_comment(
+            "test/model", review, "abcdef123456", max_chars=400
+        )
+
+        self.assertLessEqual(len(body), 400)
+        self.assertIn("Review truncated", body)
+        self.assertIn("Automated review generated via OpenRouter", body)
+        before_notice = body.split("Review truncated", 1)[0]
+        self.assertEqual(before_notice.count("~~~"), 2)
+        self.assertEqual(body.count("~~~"), 2)
+
+
 class ReviewCommandTests(unittest.TestCase):
-    def test_matches_exact_command_or_command_followed_by_whitespace(self):
+    def test_matches_case_insensitive_exact_or_single_space_arguments(self):
         for body in (
             "/ai-review",
             "/ai-review ",
             "/ai-review focus on concurrency",
+            "/AI-REVIEW",
+            "/Ai-Review focus on tests",
+            "/AI-REVIEW ",
+        ):
+            with self.subTest(body=body):
+                self.assertTrue(ai_review.is_review_command(body))
+
+    def test_rejects_similar_commands_newline_tab_and_leading_text(self):
+        for body in (
+            "",
+            None,
+            "/ai-reviewer",
+            "/AI-REVIEWER",
+            "/ai-reviewer focus on tests",
+            "/ai-reviewx",
+            "please run /ai-review",
+            " /ai-review",
+            "/ai-review\n",
+            "/ai-review\t",
             "/ai-review\nfocus on tests",
             "/ai-review\tfocus",
             "/ai-review\r\nfocus",
         ):
             with self.subTest(body=body):
-                self.assertTrue(ai_review.is_review_command(body))
-
-    def test_rejects_similar_commands_and_leading_text(self):
-        for body in (
-            "",
-            None,
-            "/ai-reviewer",
-            "/ai-reviewer focus on tests",
-            "/ai-reviewx",
-            "please run /ai-review",
-            " /ai-review",
-            "/AI-REVIEW",
-        ):
-            with self.subTest(body=body):
                 self.assertFalse(ai_review.is_review_command(body))
+
+
+class WorkflowContractTests(unittest.TestCase):
+    def setUp(self):
+        workflow = (
+            Path(ai_review.__file__).resolve().parents[1]
+            / "workflows"
+            / "ai-review.yml"
+        )
+        self.workflow = workflow.read_text(encoding="utf-8")
+
+    def test_comment_command_condition_matches_script_contract(self):
+        self.assertIn("github.event.comment.body == '/ai-review'", self.workflow)
+        self.assertIn(
+            "startsWith(github.event.comment.body, '/ai-review ')", self.workflow
+        )
+        self.assertNotIn("PR_HEAD_SHA", self.workflow)
+
+    def test_review_deadline_is_passed_to_the_script(self):
+        self.assertIn("REVIEW_DEADLINE_SECONDS:", self.workflow)
+        self.assertIn("'3300'", self.workflow)
 
 
 class DiffErrorHandlingTests(EnvTestCase):
@@ -758,6 +1029,59 @@ class OpenRouterRequestTests(unittest.TestCase):
 
         def read(self):
             return json.dumps(self.payload).encode("utf-8")
+
+    def test_http_fatal_statuses_raise_fatal_request_error(self):
+        url = ai_review.OPENROUTER_API
+        for status in (401, 402, 403):
+            with self.subTest(status=status):
+                sentinel = f"account detail SENTINEL-{status}"
+                error = urllib.error.HTTPError(
+                    url,
+                    status,
+                    "fatal",
+                    {},
+                    io.BytesIO(f'{{"error": "{sentinel}"}}'.encode("utf-8")),
+                )
+                with mock.patch.dict(os.environ, self.env(), clear=True):
+                    with mock.patch.object(
+                        ai_review.urllib.request, "urlopen", side_effect=error
+                    ):
+                        with self.assertRaises(ai_review.OpenRouterFatalError) as context:
+                            ai_review.review_with_openrouter(
+                                "sk-secret",
+                                "test/model",
+                                make_pull(),
+                                "diff --git a/a b/a\n+x\n",
+                                1000,
+                            )
+                self.assertEqual(context.exception.status, status)
+                self.assertIn(sentinel, str(context.exception))
+
+    def test_http_nonfatal_status_raises_nonfatal_request_error(self):
+        url = ai_review.OPENROUTER_API
+        sentinel = "upstream detail SENTINEL-500"
+        error = urllib.error.HTTPError(
+            url,
+            500,
+            "server error",
+            {},
+            io.BytesIO(f'{{"error": "{sentinel}"}}'.encode("utf-8")),
+        )
+        with mock.patch.dict(os.environ, self.env(), clear=True):
+            with mock.patch.object(
+                ai_review.urllib.request, "urlopen", side_effect=error
+            ):
+                with self.assertRaises(ai_review.OpenRouterRequestError) as context:
+                    ai_review.review_with_openrouter(
+                        "sk-secret",
+                        "test/model",
+                        make_pull(),
+                        "diff --git a/a b/a\n+x\n",
+                        1000,
+                    )
+        self.assertNotIsInstance(context.exception, ai_review.OpenRouterFatalError)
+        self.assertEqual(context.exception.status, 500)
+        self.assertIn(sentinel, str(context.exception))
 
     def test_request_keeps_system_prompt_and_untrusted_data_framing(self):
         pull = make_pull()
@@ -831,6 +1155,9 @@ class OpenRouterRequestTests(unittest.TestCase):
         self.assertIn(f"Files in this chunk: {path}", user_prompt)
         self.assertIn(f"diff --git a/{path} b/{path}", user_prompt)
         self.assertIn("@@ ", user_prompt)
+        self.assertIn(ai_review.CONTINUATION_MARKER.strip(), user_prompt)
+        self.assertIn("continuation", user_prompt.lower())
+        self.assertIn("original file line numbers", user_prompt)
 
     def env(self) -> dict:
         return {

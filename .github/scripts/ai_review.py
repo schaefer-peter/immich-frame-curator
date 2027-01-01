@@ -10,12 +10,19 @@ the pull request. It only uses the Python standard library.
 The filtered diff is never silently truncated: every chunk up to
 MAX_REVIEW_CHUNKS is reviewed, and if the diff requires more chunks than the
 cap the published review is explicitly marked as partial. Failed chunks are
-listed as partial too. Oversized file sections repeat file and hunk headers on
-continuation chunks, and those headers count against MAX_DIFF_CHARS. The
-published comment is capped at GitHub's 65,536 character limit and points to
-the full text in the workflow job summary. The PR head SHA is re-checked after
-fetching the diff so a mid-fetch push cannot misattribute the review. The
-existing marked bot comment is found across paginated comments.
+listed as partial too, using safe short statuses in the PR comment while
+detailed provider errors go to stderr and the job summary. Oversized file
+sections start continuation chunks with an explicit continuation marker and
+repeat file and hunk headers; those headers keep original file line numbers
+and count against MAX_DIFF_CHARS. Fatal OpenRouter failures (HTTP 401/402/403)
+abort remaining chunks immediately, and an overall REVIEW_DEADLINE_SECONDS
+deadline stops starting new chunks; completed chunks are still published as a
+partial review, then the run exits non-zero. The published comment is capped
+at GitHub's 65,536 character limit, closes any open Markdown code fence, and
+points to the full text in the workflow job summary. The PR head SHA is always
+the live head verified around the diff fetch, so a mid-fetch push or stale
+event payload cannot misattribute the review. The existing marked bot comment
+is found across paginated comments.
 
 Required environment variables:
     GITHUB_TOKEN         Token with pull-requests: write (covers PR comments)
@@ -28,16 +35,20 @@ Optional environment variables:
     OPENROUTER_MAX_TOKENS
                          Maximum completion tokens per chunk, including
                          reasoning tokens for reasoning models (default: 8000)
-    PR_HEAD_SHA          Head commit SHA, shown in the comment; falls back to
-                         the pull request API head SHA when absent or blank
     MAX_DIFF_CHARS       Maximum diff characters per review chunk, including
                          repeated file/hunk context on continuation chunks
                          (default: 80000); too small a value fails clearly
     MAX_REVIEW_CHUNKS    Maximum number of chunks reviewed in one run
                          (default: 15, about 1.2M characters at the default
                          chunk size); beyond this the review is marked partial
+    REVIEW_DEADLINE_SECONDS
+                         Overall review deadline in seconds (default: 3300);
+                         before starting a new chunk, completed chunks are
+                         published as a partial review and the run exits
+                         non-zero
     EVENT_NAME           GitHub event name; when issue_comment, the comment
-                         body must be an exact /ai-review command
+                         body must be a case-insensitive exact /ai-review
+                         command or "/ai-review " followed by arguments
     PR_COMMENT_BODY      Pull request comment body for command validation
     GITHUB_API_URL       GitHub REST base URL (default: https://api.github.com)
     OPENROUTER_API_URL   OpenRouter chat completions URL
@@ -49,6 +60,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -58,6 +70,9 @@ DEFAULT_MODEL = "anthropic/claude-haiku-5.5"
 DEFAULT_MAX_DIFF_CHARS = 80_000
 DEFAULT_MAX_REVIEW_CHUNKS = 15
 DEFAULT_MAX_TOKENS = 8_000
+DEFAULT_REVIEW_DEADLINE_SECONDS = 3_300
+DEADLINE_FAILURE_STATUS = "review deadline exceeded before this chunk was attempted"
+FATAL_SKIPPED_STATUS = "not attempted: skipped after a fatal OpenRouter error"
 GITHUB_API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
 OPENROUTER_API = os.environ.get(
     "OPENROUTER_API_URL", "https://openrouter.ai/api/v1/chat/completions"
@@ -74,7 +89,12 @@ SKIPPED_FILE_PATTERNS = (
 
 DIFF_SECTION_RE = re.compile(r"(?m)^(?=diff --git )")
 DIFF_GIT_HEADER_RE = re.compile(r"^diff --git a/(\S+) b/(\S+)$", re.MULTILINE)
-AI_REVIEW_COMMAND_RE = re.compile(r"^/ai-review(?:\s|$)")
+CONTINUATION_MARKER = (
+    "# ai-review continuation; hunk line numbers refer to the original file\n"
+)
+AI_REVIEW_COMMAND_RE = re.compile(
+    r"^/ai-review(?: .*)?\Z", re.IGNORECASE | re.DOTALL
+)
 
 SYSTEM_PROMPT = """\
 You are a senior Java and Quarkus code reviewer. Review the pull request diff \
@@ -127,17 +147,13 @@ def parse_positive_int_env(name: str, default: int) -> int:
 
 
 def is_review_command(body: str | None) -> bool:
-    """Matches /ai-review alone or followed by whitespace and arguments."""
+    """Matches /ai-review case-insensitively, alone or after one space.
+
+    An exact "/ai-review" or "/ai-review <arguments>" is accepted. A newline
+    or tab immediately after the command is rejected, matching the workflow's
+    case-insensitive equality/startsWith condition.
+    """
     return bool(body and AI_REVIEW_COMMAND_RE.match(body))
-
-
-def resolve_head_sha(env_value: str | None, pull: dict) -> str:
-    """Uses PR_HEAD_SHA when set, otherwise falls back to the PR API head SHA."""
-    env_sha = (env_value or "").strip()
-    if env_sha:
-        return env_sha
-    head = pull.get("head") or {}
-    return (head.get("sha") or "").strip()
 
 
 def write_summary(text: str) -> None:
@@ -149,6 +165,28 @@ def write_summary(text: str) -> None:
             handle.write(text + "\n")
     except OSError as exc:
         print(f"Could not write job summary: {exc}", file=sys.stderr)
+
+
+class OpenRouterRequestError(RuntimeError):
+    """OpenRouter failure carrying an optional HTTP status for safe reporting."""
+
+    def __init__(self, message: str, *, status: int | None = None):
+        self.status = status
+        super().__init__(message)
+
+
+class OpenRouterFatalError(OpenRouterRequestError):
+    """Systematic OpenRouter failure (bad key/quota/forbidden) that aborts the run."""
+
+
+def safe_failure_status(exc: Exception) -> str:
+    """Returns a short comment-safe status without provider or account details."""
+    status = getattr(exc, "status", None)
+    if isinstance(exc, OpenRouterRequestError):
+        if status is not None:
+            return f"OpenRouter request failed (HTTP {status})"
+        return "OpenRouter request failed"
+    return "unexpected review error"
 
 
 class GitHubAPIError(RuntimeError):
@@ -231,9 +269,10 @@ def split_section(section: str, limit: int) -> list[str]:
     """Splits one diff section into pieces no longer than limit characters.
 
     Splits at line boundaries where possible; a single line longer than limit
-    is hard-split. Continuation pieces repeat the file diff header and the
-    active hunk header, and that context counts against the limit. Every
-    non-synthetic diff line is preserved in order.
+    is hard-split. Continuation pieces start with an explicit continuation
+    marker, then repeat the file diff header and the active hunk header; that
+    synthetic context counts against the limit. Every non-synthetic diff line
+    is preserved in order.
     """
     if limit <= 0:
         raise ValueError("limit must be positive")
@@ -247,7 +286,7 @@ def split_section(section: str, limit: int) -> list[str]:
     current_hunk = ""
 
     def context_prefix(next_text: str) -> str:
-        prefix = header_line
+        prefix = CONTINUATION_MARKER + header_line
         if next_text.startswith("@@ "):
             # The content itself starts with the active hunk header.
             return prefix
@@ -344,6 +383,15 @@ def review_with_openrouter(
         )
         if chunk_files:
             chunk_context += "Files in this chunk: " + ", ".join(chunk_files) + "\n"
+        if CONTINUATION_MARKER.strip() in diff:
+            chunk_context += (
+                "This chunk continues an oversized file diff. Lines starting "
+                "with the ai-review continuation marker are synthetic context, "
+                "not file content. `@@` hunk headers keep the original file "
+                "line numbers, so continuation lines do not restart at line 1; "
+                "map reported line references using those original file line "
+                "numbers.\n"
+            )
         chunk_context += f"Chunk size: {len(diff)} characters.\n\n"
     user_prompt = (
         f"Pull request: {pull['title']} (#{pull['number']})\n"
@@ -382,13 +430,20 @@ def review_with_openrouter(
             data = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         details = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"OpenRouter request failed with HTTP {exc.code}: {details[:500]}") from exc
+        message = (
+            f"OpenRouter request failed with HTTP {exc.code}: {details[:500]}"
+        )
+        if exc.code in (401, 402, 403):
+            raise OpenRouterFatalError(message, status=exc.code) from exc
+        raise OpenRouterRequestError(message, status=exc.code) from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"OpenRouter request failed: {exc.reason}") from exc
+        raise OpenRouterRequestError(f"OpenRouter request failed: {exc.reason}") from exc
 
     choices = data.get("choices") or []
     if not choices:
-        raise RuntimeError(f"OpenRouter returned no choices: {json.dumps(data)[:500]}")
+        raise OpenRouterRequestError(
+            f"OpenRouter returned no choices: {json.dumps(data)[:500]}"
+        )
     message = choices[0].get("message") or {}
     content = (message.get("content") or "").strip()
     if not content:
@@ -401,8 +456,49 @@ def review_with_openrouter(
             details += f", reasoning_tokens={reasoning_tokens}"
         if message.get("reasoning") or message.get("reasoning_details"):
             details += ", reasoning-only response"
-        raise RuntimeError(f"OpenRouter returned an empty review ({details})")
+        raise OpenRouterRequestError(
+            f"OpenRouter returned an empty review ({details})"
+        )
     return content
+
+
+FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def open_code_fence(text: str) -> str | None:
+    """Returns the closing marker for an unclosed Markdown fence, if any."""
+    active: str | None = None
+    for line in text.splitlines():
+        if active is None:
+            match = FENCE_OPEN_RE.match(line)
+            if match:
+                active = match.group(1)
+            continue
+        char = active[0]
+        if re.match(
+            rf"^ {{0,3}}{re.escape(char)}{{{len(active)},}}[ \t]*$", line
+        ):
+            active = None
+    return active
+
+
+def truncate_review_preserving_fences(review: str, available: int) -> str:
+    """Truncates review to available chars, closing any open code fence."""
+    truncated = review[:available].rstrip()
+    while True:
+        fence = open_code_fence(truncated)
+        if not fence:
+            return truncated
+        closing = f"\n{fence}"
+        budget = available - len(closing)
+        if budget <= 0:
+            raise ValueError(
+                "max_chars is too small to close an open code fence while truncating"
+            )
+        candidate = review[:budget].rstrip()
+        if open_code_fence(candidate) == fence:
+            return candidate + closing
+        truncated = candidate
 
 
 def build_comment(
@@ -443,7 +539,7 @@ def build_comment(
             f"max_chars={max_chars} is too small to fit the comment header, "
             "truncation notice and footer"
         )
-    truncated_review = review[:available].rstrip()
+    truncated_review = truncate_review_preserving_fences(review, available)
     return f"{prefix}{truncated_review}{truncation_notice}{suffix}"
 
 
@@ -454,7 +550,6 @@ def pull_head_sha(pull: dict) -> str:
 def fetch_pull_diff_with_head_check(
     pull_url: str,
     token: str,
-    env_head_sha: str | None,
     *,
     max_attempts: int = 2,
 ) -> tuple[dict, str, str]:
@@ -462,13 +557,14 @@ def fetch_pull_diff_with_head_check(
 
     The head is compared before and after fetching the diff. If a push landed
     mid-fetch, the diff is fetched once more for the new head; a second change
-    fails clearly so the review is never attributed to the wrong commit.
+    fails clearly so the review is never attributed to the wrong commit. The
+    returned SHA is always the live head verified around the diff fetch, never
+    an event payload SHA.
     """
     pull = github_json("GET", pull_url, token)
     if not isinstance(pull, dict):
         raise RuntimeError(f"GitHub API returned no pull request for {pull_url}")
     current_sha = pull_head_sha(pull)
-    head_changed = False
     for attempt in range(1, max_attempts + 1):
         diff = fetch_pr_diff(pull_url, token)
         after = github_json("GET", pull_url, token)
@@ -476,8 +572,7 @@ def fetch_pull_diff_with_head_check(
             raise RuntimeError(f"GitHub API returned no pull request for {pull_url}")
         after_sha = pull_head_sha(after)
         if after_sha == current_sha:
-            head_sha = after_sha if head_changed else resolve_head_sha(env_head_sha, pull)
-            return after, diff, head_sha
+            return after, diff, after_sha
         if attempt < max_attempts:
             print(
                 "Pull request head changed from "
@@ -486,7 +581,6 @@ def fetch_pull_diff_with_head_check(
             )
             pull = after
             current_sha = after_sha
-            head_changed = True
             continue
         raise RuntimeError(
             "Pull request head changed while fetching the diff "
@@ -571,11 +665,13 @@ def main() -> int:
     max_diff_chars = parse_positive_int_env("MAX_DIFF_CHARS", DEFAULT_MAX_DIFF_CHARS)
     max_review_chunks = parse_positive_int_env("MAX_REVIEW_CHUNKS", DEFAULT_MAX_REVIEW_CHUNKS)
     max_tokens = parse_positive_int_env("OPENROUTER_MAX_TOKENS", DEFAULT_MAX_TOKENS)
+    deadline_seconds = parse_positive_int_env(
+        "REVIEW_DEADLINE_SECONDS", DEFAULT_REVIEW_DEADLINE_SECONDS
+    )
+    review_deadline = time.monotonic() + deadline_seconds
 
     pull_url = f"{GITHUB_API}/repos/{repository}/pulls/{pr_number}"
-    pull, diff, head_sha = fetch_pull_diff_with_head_check(
-        pull_url, token, os.environ.get("PR_HEAD_SHA")
-    )
+    pull, diff, head_sha = fetch_pull_diff_with_head_check(pull_url, token)
     filtered_diff = filter_diff(diff)
     if not filtered_diff.strip():
         message = "AI review skipped: no reviewable text changes found in this pull request."
@@ -601,7 +697,22 @@ def main() -> int:
 
     reviews: list[str | None] = []
     failures: dict[int, str] = {}
+    failure_details: dict[int, str] = {}
     for index, chunk in enumerate(reviewed_chunks, start=1):
+        if time.monotonic() >= review_deadline:
+            for remaining in range(index, len(reviewed_chunks) + 1):
+                failures[remaining] = DEADLINE_FAILURE_STATUS
+                failure_details[remaining] = (
+                    f"review deadline of {deadline_seconds}s exceeded before "
+                    f"starting chunk {remaining}/{total_chunks}"
+                )
+                reviews.append(None)
+                print(
+                    f"Warning: review deadline exceeded; not starting chunk "
+                    f"{remaining}/{total_chunks}",
+                    file=sys.stderr,
+                )
+            break
         files = files_in_chunk(chunk)
         print(
             f"Reviewing chunk {index}/{total_chunks} ({len(chunk)} chars"
@@ -618,18 +729,43 @@ def main() -> int:
                 chunk_count=total_chunks,
                 chunk_files=files,
             )
-        except Exception as exc:
-            failures[index] = str(exc)
+        except OpenRouterFatalError as exc:
+            failures[index] = safe_failure_status(exc)
+            failure_details[index] = str(exc)
             reviews.append(None)
-            print(f"Warning: review failed for chunk {index}/{total_chunks}: {exc}")
+            print(
+                f"Error: fatal review failure for chunk {index}/{total_chunks}: {exc}",
+                file=sys.stderr,
+            )
+            for remaining in range(index + 1, len(reviewed_chunks) + 1):
+                failures[remaining] = FATAL_SKIPPED_STATUS
+                failure_details[remaining] = (
+                    f"chunk {remaining}/{total_chunks} skipped after fatal "
+                    f"failure in chunk {index}/{total_chunks}"
+                )
+                reviews.append(None)
+                print(
+                    f"Warning: skipping chunk {remaining}/{total_chunks} after "
+                    f"fatal OpenRouter error",
+                    file=sys.stderr,
+                )
+            break
+        except Exception as exc:
+            failures[index] = safe_failure_status(exc)
+            failure_details[index] = str(exc)
+            reviews.append(None)
+            print(
+                f"Warning: review failed for chunk {index}/{total_chunks}: {exc}",
+                file=sys.stderr,
+            )
             continue
         reviews.append(review)
 
     successful_chunks = sum(1 for review in reviews if review is not None)
     if successful_chunks == 0:
         details = "; ".join(
-            f"chunk {index}/{total_chunks}: {message}"
-            for index, message in sorted(failures.items())
+            f"chunk {index}/{total_chunks}: {failure_details.get(index, failures[index])}"
+            for index in sorted(failures)
         )
         raise RuntimeError(
             f"Review failed for all {len(reviewed_chunks)} reviewed chunk(s): {details}"
@@ -695,7 +831,21 @@ def main() -> int:
         created = github_json("POST", comments_url, token, {"body": comment_body})
         print(f"Created review comment {created['id']}")
 
-    write_summary(full_comment_body)
+    summary_text = full_comment_body
+    if failure_details:
+        diagnostics = "\n".join(
+            f"- Chunk {index}/{total_chunks}: {failure_details.get(index, failures[index])}"
+            for index in sorted(failures)
+        )
+        summary_text += f"\n\n---\n\n### Review diagnostics\n\n{diagnostics}\n"
+    write_summary(summary_text)
+    if failures:
+        failed_indices = ", ".join(str(index) for index in sorted(failures))
+        raise RuntimeError(
+            f"Partial review published, but review failed for chunk(s) "
+            f"{failed_indices} of {total_chunks}. See workflow logs and job "
+            "summary for diagnostics."
+        )
     return 0
 
 

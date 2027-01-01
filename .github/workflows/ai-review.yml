@@ -2,16 +2,23 @@ name: AI Code Review
 
 on:
   # Opt-in only: comment "/ai-review" (or "/ai-review <arguments>") on a pull
-  # request (OWNER/MEMBER/COLLABORATOR). Similar commands like "/ai-reviewer"
-  # are ignored.
+  # request (OWNER/MEMBER/COLLABORATOR). Matching is case-insensitive, exactly
+  # or with one space before arguments; newline/tab separators and similar
+  # commands like "/ai-reviewer" are ignored. The script applies the same rule.
+  # Authorized manual triggers (comment and workflow_dispatch) intentionally
+  # may review fork and Dependabot pull requests; the label path below excludes
+  # them. The script only reads the PR diff via the API and never checks out or
+  # executes pull request code (checkout is always base/default branch only).
   issue_comment:
     types:
       - created
-  # Opt-in only: add the "ai-review" label to a pull request.
+  # Opt-in only: add the "ai-review" label to a same-repository, non-draft pull
+  # request. Fork and Dependabot PRs are excluded on this automatic path.
   pull_request_target:
     types:
       - labeled
   # Opt-in only: run manually from the Actions tab with a pull request number.
+  # This path may target fork or Dependabot PRs when run by an authorized actor.
   workflow_dispatch:
     inputs:
       pr_number:
@@ -25,12 +32,21 @@ on:
 
 permissions:
   contents: read
-  # pull-requests: write covers reading PR metadata/diff and posting or updating
-  # the single review comment on the pull request.
+  # Least privilege for this job: pull-requests: write covers reading PR
+  # metadata/diff and posting or updating the single review comment on the pull
+  # request, without granting contents: write or broader issues: write.
   pull-requests: write
 
 jobs:
   review:
+    # GitHub expression == and startsWith are case-insensitive; this is the
+    # same exact-or-single-space contract enforced by is_review_command().
+    # OWNER, MEMBER and COLLABORATOR comment authors are all accepted (MEMBER
+    # does not necessarily imply repository write access).
+    # The label branch only accepts same-repository, non-draft, non-Dependabot
+    # PRs; the comment and workflow_dispatch branches intentionally may review
+    # fork or Dependabot PRs when triggered by an authorized user, and the
+    # script never checks out or executes pull request code.
     if: >-
       (
         github.event_name == 'issue_comment' &&
@@ -107,9 +123,11 @@ jobs:
           OPENROUTER_MAX_TOKENS: ${{ vars.OPENROUTER_MAX_TOKENS || '8000' }}
           MAX_DIFF_CHARS: ${{ vars.MAX_DIFF_CHARS || '80000' }}
           MAX_REVIEW_CHUNKS: ${{ vars.MAX_REVIEW_CHUNKS || '15' }}
+          # Publish completed chunks before the 60-minute job timeout.
+          REVIEW_DEADLINE_SECONDS: ${{ vars.REVIEW_DEADLINE_SECONDS || '3300' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # PR_NUMBER is written to GITHUB_ENV by the previous step.
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          # PR_NUMBER is written to GITHUB_ENV by the previous step. The script
+          # always uses the live PR head it verifies around the diff fetch.
           EVENT_NAME: ${{ github.event_name }}
           PR_COMMENT_BODY: ${{ github.event.comment.body || '' }}
         run: python3 .github/scripts/ai_review.py
