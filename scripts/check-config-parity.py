@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Repo-wide configuration default parity checker.
 
-Checks that defaults documented or repeated across application.properties,
-docker-compose.yml, README.md and .env.example stay in lockstep.
+Checks that defaults and duplicated configuration contracts documented or
+repeated across application.properties, Java @WithDefault mappings and default
+constants, docker-compose.yml (env, volume and service contract defaults),
+Containerfile ENV defaults, README.md tables and prose, .env.example, and the
+scripts/run-curation.sh staging fallback stay in lockstep.
 """
 
 from __future__ import annotations
@@ -457,12 +460,16 @@ def derived_token_cache_default(root: Path, errors: list[str]) -> str | None:
     return f"<state>/{values['SIDECAR_DIRECTORY']}/{values['TOKEN_CACHE_FILE']}"
 
 
+def split_csv(value: str) -> list[str]:
+    return [token.strip() for token in value.split(",") if token.strip()]
+
+
 def check_properties_against_readme(
-    root: Path, properties: dict[str, str], readme_text: str, errors: list[str]
+    root: Path, env_defaults: dict[str, str], readme_text: str, errors: list[str]
 ) -> None:
     readme = parse_readme_table(readme_text)
     expected_token_cache = derived_token_cache_default(root, errors)
-    for var, default in sorted(properties.items()):
+    for var, default in sorted(env_defaults.items()):
         if var not in readme:
             errors.append(f"README configuration table is missing {var}")
         elif var == "AURA_TOKEN_CACHE_FILE":
@@ -474,6 +481,77 @@ def check_properties_against_readme(
         elif readme[var] != default:
             errors.append(
                 f"README default for {var} ({readme[var]}) differs from application.properties ({default})"
+            )
+
+
+def check_readme_prose_defaults(
+    env_defaults: dict[str, str], readme_text: str, errors: list[str]
+) -> None:
+    excluded_prose = re.search(
+        r"Other formats Immich\s+accepts that the sidecar cannot decode(.*?)"
+        r"`CURATOR_EXCLUDED_EXTENSIONS`",
+        readme_text,
+        re.S,
+    )
+    if not excluded_prose:
+        errors.append("could not read CURATOR_EXCLUDED_EXTENSIONS prose list from README")
+    else:
+        documented_extensions = re.findall(r"`([a-z0-9]+)`", excluded_prose.group(1))
+        expected_extensions = split_csv(env_defaults.get("CURATOR_EXCLUDED_EXTENSIONS", ""))
+        documented_set = set(documented_extensions)
+        expected_set = set(expected_extensions)
+        if documented_set != expected_set or len(documented_extensions) != len(documented_set):
+            details: list[str] = []
+            missing = sorted(expected_set - documented_set)
+            extra = sorted(documented_set - expected_set)
+            if missing:
+                details.append("missing: " + ", ".join(missing))
+            if extra:
+                details.append("extra: " + ", ".join(extra))
+            if len(documented_extensions) != len(documented_set):
+                details.append("duplicate extensions")
+            errors.append(
+                "README CURATOR_EXCLUDED_EXTENSIONS prose list differs from "
+                "application.properties (" + "; ".join(details) + ")"
+            )
+
+    max_attempts_prose = re.search(r"with default max attempts `([^`]+)`", readme_text)
+    if not max_attempts_prose:
+        errors.append("could not read max-attempts prose default from README")
+    else:
+        documented_max_attempts = max_attempts_prose.group(1)
+        expected_max_attempts = env_defaults.get("SIDECAR_UPLOAD_MAX_ATTEMPTS")
+        if expected_max_attempts is None:
+            errors.append(
+                "application.properties is missing SIDECAR_UPLOAD_MAX_ATTEMPTS default "
+                "for README max-attempts prose"
+            )
+        elif documented_max_attempts != expected_max_attempts:
+            errors.append(
+                f"README max-attempts prose ({documented_max_attempts}) differs from "
+                f"application.properties SIDECAR_UPLOAD_MAX_ATTEMPTS ({expected_max_attempts})"
+            )
+
+    retention_prose = re.search(
+        r"`CURATOR_STAGING_RETENTION`\s+defaults\s+to\s+keeping\s+the\s+last\s+"
+        r"successful\s+batch\s+\(`([^`]+)`\)",
+        readme_text,
+        re.S,
+    )
+    if not retention_prose:
+        errors.append("could not read CURATOR_STAGING_RETENTION prose default from README")
+    else:
+        documented_retention = retention_prose.group(1)
+        expected_retention = env_defaults.get("CURATOR_STAGING_RETENTION")
+        if expected_retention is None:
+            errors.append(
+                "application.properties is missing CURATOR_STAGING_RETENTION default "
+                "for README prose"
+            )
+        elif documented_retention != expected_retention:
+            errors.append(
+                f"README CURATOR_STAGING_RETENTION prose default ({documented_retention}) "
+                f"differs from application.properties ({expected_retention})"
             )
 
 
@@ -532,12 +610,18 @@ def check_env_example(
         return set()
     env_vars: set[str] = set()
     env_uncommented: set[str] = set()
-    for line in env_text.splitlines():
-        match = re.match(r"^(#?)\s*([A-Z0-9_]+)=", line)
-        if match:
-            env_vars.add(match.group(2))
-            if match.group(1) == "":
-                env_uncommented.add(match.group(2))
+    entries: list[tuple[int, bool, str, str]] = []
+    for line_number, line in enumerate(env_text.splitlines(), start=1):
+        match = re.match(r"^(#?)\s*([A-Z0-9_]+)=(.*)$", line)
+        if not match:
+            continue
+        commented = match.group(1) == "#"
+        var = match.group(2)
+        value = match.group(3).strip()
+        entries.append((line_number, commented, var, value))
+        env_vars.add(var)
+        if not commented:
+            env_uncommented.add(var)
     if compose_vars != env_vars:
         errors.append(
             ".env.example variables differ from docker-compose.yml "
@@ -546,6 +630,19 @@ def check_env_example(
     for var in sorted(required_vars):
         if var not in env_uncommented:
             errors.append(f".env.example must define required variable {var} uncommented")
+    for line_number, commented, var, value in entries:
+        if not value:
+            continue
+        if var in required_vars:
+            continue
+        if var in HOST_DIR_VARS:
+            continue
+        if not commented and value.startswith("replace-with-"):
+            continue
+        errors.append(
+            f".env.example line {line_number} optional variable {var} must stay empty/commented "
+            f"without a concrete default value (found {value!r})"
+        )
     return env_vars
 
 
@@ -554,6 +651,8 @@ def check_readme_env_template(
 ) -> None:
     duplicated: set[str] = set()
     in_fence = False
+    fence_char = ""
+    fence_length = 0
     block_vars: set[str] = set()
 
     def flush_block() -> None:
@@ -563,12 +662,24 @@ def check_readme_env_template(
 
     for line in readme_text.splitlines():
         stripped = line.strip()
-        if stripped.startswith("```"):
-            if in_fence:
-                flush_block()
-            in_fence = not in_fence
-            continue
+        fence_match = re.match(r"^(`{3,}|~{3,})(.*)$", stripped)
         if not in_fence:
+            if fence_match:
+                fence_char = fence_match.group(1)[0]
+                fence_length = len(fence_match.group(1))
+                in_fence = True
+                block_vars.clear()
+            continue
+        if (
+            fence_match
+            and fence_match.group(1)[0] == fence_char
+            and len(fence_match.group(1)) >= fence_length
+            and not fence_match.group(2).strip()
+        ):
+            flush_block()
+            in_fence = False
+            fence_char = ""
+            fence_length = 0
             continue
         match = re.match(r"^\s*(?:#\s*)?(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=", line)
         if match and match.group(1) in known_env_vars:
@@ -583,6 +694,12 @@ def check_readme_env_template(
 
 
 def check_compose_contract(compose_text: str, errors: list[str]) -> None:
+    """Check docker-compose.yml service wiring contracts.
+
+    These assertions intentionally live with the config parity checker rather
+    than the wrapper tests so the CI parity step remains the single guard for
+    docker-compose.yml configuration drift alongside env/volume/default checks.
+    """
     if 'SIDECAR_ADAPTER: "${SIDECAR_ADAPTER:?' not in compose_text:
         errors.append(
             "docker-compose.yml SIDECAR_ADAPTER must be required explicitly "
@@ -621,8 +738,8 @@ def check_curator_dry_run_override(
 
 
 def check_host_path_defaults(
-    root: Path, compose_text: str, readme_text: str, errors: list[str]
-) -> None:
+    compose_text: str, readme_text: str, errors: list[str]
+) -> tuple[dict[str, str], dict[str, str]]:
     active_compose = "\n".join(
         line for line in compose_text.splitlines() if not line.strip().startswith("#")
     )
@@ -659,6 +776,30 @@ def check_host_path_defaults(
                     f"README default for {var} ({readme_host_defaults[var]}) differs from "
                     f"docker-compose.yml ({compose_host_defaults[var]})"
                 )
+    return compose_host_defaults, readme_host_defaults
+
+
+def check_wrapper_staging_fallback(
+    root: Path,
+    compose_host_defaults: dict[str, str],
+    readme_host_defaults: dict[str, str],
+    readme_text: str,
+    errors: list[str],
+) -> None:
+    wrapper_prose = re.search(
+        r"it defaults to `([^`]+)`\s+relative to the\s+compose directory",
+        readme_text,
+        re.S,
+    )
+    if not wrapper_prose:
+        errors.append("could not read STAGING_HOST_DIR wrapper prose default from README")
+    elif "STAGING_HOST_DIR" in compose_host_defaults:
+        documented_prose_default = wrapper_prose.group(1)
+        if documented_prose_default != compose_host_defaults["STAGING_HOST_DIR"]:
+            errors.append(
+                f"README wrapper prose default for STAGING_HOST_DIR ({documented_prose_default}) "
+                f"differs from docker-compose.yml ({compose_host_defaults['STAGING_HOST_DIR']})"
+            )
 
     wrapper_text = read_required(root, "scripts/run-curation.sh", errors)
     if wrapper_text is None:
@@ -772,27 +913,38 @@ def check_fixed_compose_env(
 
 def check_compose_defaults(
     compose_defaults: dict[str, str],
-    properties: dict[str, str],
+    env_defaults: dict[str, str],
     errors: list[str],
 ) -> None:
     for var, default in sorted(compose_defaults.items()):
-        if not default:
-            continue
         if var == "CURATOR_DRY_RUN":
             continue
-        if var not in properties:
+        if not default:
+            property_default = env_defaults.get(var)
+            if property_default is None:
+                errors.append(
+                    f"docker-compose.yml default for {var} is blank/missing and has no "
+                    "application.properties default to compare"
+                )
+            elif property_default not in ("", "unset"):
+                errors.append(
+                    f"docker-compose.yml default for {var} is blank/missing but "
+                    f"application.properties default is {property_default}"
+                )
+            continue
+        if var not in env_defaults:
             errors.append(
                 f"docker-compose.yml default for {var} has no application.properties default to compare"
             )
-        elif properties[var] != default:
+        elif env_defaults[var] != default:
             errors.append(
                 f"docker-compose.yml default for {var} ({default}) differs from "
-                f"application.properties ({properties[var]})"
+                f"application.properties ({env_defaults[var]})"
             )
 
 
-def check_excluded_extensions(properties: dict[str, str], errors: list[str]) -> None:
-    extensions = properties.get("CURATOR_EXCLUDED_EXTENSIONS", "")
+def check_excluded_extensions(env_defaults: dict[str, str], errors: list[str]) -> None:
+    extensions = env_defaults.get("CURATOR_EXCLUDED_EXTENSIONS", "")
     for extension in REQUIRED_EXTENSIONS:
         if f",{extension}," not in f",{extensions},":
             errors.append(f"CURATOR_EXCLUDED_EXTENSIONS default is missing {extension}")
@@ -811,7 +963,12 @@ def collect_errors(root: Path) -> list[str]:
     env_vars = check_env_example(root, compose.variables, compose.required, errors)
 
     if compose_text is not None and readme_text is not None:
-        check_host_path_defaults(root, compose_text, readme_text, errors)
+        compose_host_defaults, readme_host_defaults = check_host_path_defaults(
+            compose_text, readme_text, errors
+        )
+        check_wrapper_staging_fallback(
+            root, compose_host_defaults, readme_host_defaults, readme_text, errors
+        )
         check_curator_dry_run_override(compose.defaults, readme_text, errors)
         check_fixed_compose_env(root, compose, readme_text, errors)
 
@@ -822,6 +979,7 @@ def collect_errors(root: Path) -> list[str]:
             readme_text, env_vars | compose.variables | set(env_defaults), errors
         )
         check_properties_against_readme(root, env_defaults, readme_text, errors)
+        check_readme_prose_defaults(env_defaults, readme_text, errors)
 
     if compose_text is not None:
         check_compose_defaults(compose.defaults, env_defaults, errors)

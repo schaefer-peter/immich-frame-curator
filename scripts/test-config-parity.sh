@@ -147,6 +147,42 @@ test_readme_host_path_default_drift_is_reported() {
   assert_checker_reports "README default for EXPORT_HOST_DIR"
 }
 
+test_readme_wrapper_host_path_prose_drift_is_reported() {
+  local fixture
+  fixture="$(make_fixture readme-wrapper-host-prose-drift)"
+  sed -i 's|it defaults to `./data/staging` relative|it defaults to `./data/stage` relative|' \
+    "$fixture/README.md"
+  run_checker "$fixture"
+  assert_checker_reports "README wrapper prose default for STAGING_HOST_DIR"
+}
+
+test_readme_excluded_extensions_prose_drift_is_reported() {
+  local fixture
+  fixture="$(make_fixture readme-excluded-extensions-prose-drift)"
+  sed -i 's|`sr2`, `srf`, `x3f`)—are excluded|`sr2`, `srf`, `x3e`)—are excluded|' \
+    "$fixture/README.md"
+  run_checker "$fixture"
+  assert_checker_reports "README CURATOR_EXCLUDED_EXTENSIONS prose list differs"
+}
+
+test_readme_max_attempts_prose_drift_is_reported() {
+  local fixture
+  fixture="$(make_fixture readme-max-attempts-prose-drift)"
+  sed -i 's|with default max attempts `3`|with default max attempts `4`|' \
+    "$fixture/README.md"
+  run_checker "$fixture"
+  assert_checker_reports "README max-attempts prose"
+}
+
+test_readme_staging_retention_prose_drift_is_reported() {
+  local fixture
+  fixture="$(make_fixture readme-staging-retention-prose-drift)"
+  sed -i 's|last successful batch (`1`)|last successful batch (`2`)|' \
+    "$fixture/README.md"
+  run_checker "$fixture"
+  assert_checker_reports "README CURATOR_STAGING_RETENTION prose default"
+}
+
 test_readme_duplicated_env_template_is_detected() {
   local fixture
   fixture="$(make_fixture readme-duplicate-env)"
@@ -158,6 +194,22 @@ test_readme_duplicated_env_template_is_detected() {
 IMMICH_BASE_URL=http://immich.lan:2283
 IMMICH_API_KEY=replace-with-read-only-immich-api-key
 ```
+EOF
+  run_checker "$fixture"
+  assert_checker_reports "README appears to duplicate .env template"
+}
+
+test_readme_tilde_fenced_env_template_is_detected() {
+  local fixture
+  fixture="$(make_fixture readme-tilde-duplicate-env)"
+  cat >>"$fixture/README.md" <<'EOF'
+
+## Duplicate environment template
+
+~~~dotenv
+IMMICH_BASE_URL=http://immich.lan:2283
+IMMICH_API_KEY=replace-with-read-only-immich-api-key
+~~~
 EOF
   run_checker "$fixture"
   assert_checker_reports "README appears to duplicate .env template"
@@ -252,6 +304,30 @@ test_compose_unquoted_or_missing_default_drift_is_reported() {
   assert_checker_reports "uses unsupported interpolation"
 }
 
+test_blank_compose_default_for_known_property_is_reported() {
+  local fixture
+  fixture="$(make_fixture compose-blank-default-drift)"
+  sed -i 's|CURATOR_BATCH_SIZE: "${CURATOR_BATCH_SIZE:-30}"|CURATOR_BATCH_SIZE: "${CURATOR_BATCH_SIZE:-}"|' \
+    "$fixture/docker-compose.yml"
+  run_checker "$fixture"
+  assert_checker_reports "docker-compose.yml default for CURATOR_BATCH_SIZE is blank/missing"
+}
+
+test_env_example_concrete_optional_default_is_reported() {
+  local fixture
+  fixture="$(make_fixture env-example-commented-default-drift)"
+  sed -i 's|^# CURATOR_BATCH_SIZE=$|# CURATOR_BATCH_SIZE=40|' \
+    "$fixture/.env.example"
+  run_checker "$fixture"
+  assert_checker_reports "optional variable CURATOR_BATCH_SIZE must stay empty/commented"
+
+  fixture="$(make_fixture env-example-uncommented-default-drift)"
+  sed -i 's|^# CURATOR_BATCH_SIZE=$|CURATOR_BATCH_SIZE=30|' \
+    "$fixture/.env.example"
+  run_checker "$fixture"
+  assert_checker_reports "optional variable CURATOR_BATCH_SIZE must stay empty/commented"
+}
+
 test_fixed_compose_containerfile_and_readme_drift_is_reported() {
   local fixture
   fixture="$(make_fixture containerfile-env-drift)"
@@ -321,15 +397,22 @@ run_test sidecar_java_default_drift_is_reported test_sidecar_java_default_drift_
 run_test sidecar_run_settings_constant_drift_is_reported test_sidecar_run_settings_constant_drift_is_reported
 run_test compose_host_path_default_drift_is_reported test_compose_host_path_default_drift_is_reported
 run_test readme_host_path_default_drift_is_reported test_readme_host_path_default_drift_is_reported
+run_test readme_wrapper_host_path_prose_drift_is_reported test_readme_wrapper_host_path_prose_drift_is_reported
+run_test readme_excluded_extensions_prose_drift_is_reported test_readme_excluded_extensions_prose_drift_is_reported
+run_test readme_max_attempts_prose_drift_is_reported test_readme_max_attempts_prose_drift_is_reported
+run_test readme_staging_retention_prose_drift_is_reported test_readme_staging_retention_prose_drift_is_reported
 run_test wrapper_staging_host_fallback_drift_is_reported test_wrapper_staging_host_fallback_drift_is_reported
 run_test token_cache_layout_drift_is_reported test_token_cache_layout_drift_is_reported
 run_test other_java_config_constant_drift_is_reported test_other_java_config_constant_drift_is_reported
 run_test readme_duplicated_env_template_is_detected test_readme_duplicated_env_template_is_detected
+run_test readme_tilde_fenced_env_template_is_detected test_readme_tilde_fenced_env_template_is_detected
 run_test readme_single_shell_env_example_is_not_flagged test_readme_single_shell_env_example_is_not_flagged
 run_test documented_curator_dry_run_override_mismatch_is_reported test_documented_curator_dry_run_override_mismatch_is_reported
 run_test compose_read_only_staging_drift_is_reported test_compose_read_only_staging_drift_is_reported
 run_test compose_adapter_requirement_drift_is_reported test_compose_adapter_requirement_drift_is_reported
 run_test compose_unquoted_or_missing_default_drift_is_reported test_compose_unquoted_or_missing_default_drift_is_reported
+run_test blank_compose_default_for_known_property_is_reported test_blank_compose_default_for_known_property_is_reported
+run_test env_example_concrete_optional_default_is_reported test_env_example_concrete_optional_default_is_reported
 run_test fixed_compose_containerfile_and_readme_drift_is_reported test_fixed_compose_containerfile_and_readme_drift_is_reported
 run_test config_parity_negative_cases_cover_each_source test_config_parity_negative_cases_cover_each_source
 

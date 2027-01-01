@@ -234,8 +234,9 @@ Curator defaults (from `curator/src/main/resources/application.properties`):
 The sidecar decodes originals with Java ImageIO plus the TwelveMonkeys JPEG/TIFF
 plugins, so the supported original formats are JPEG (`jpg`, `jpeg`, `jpe`, `jfif`,
 `insp`, `mpo`), PNG, GIF, BMP, WBMP, and TIFF (`tif`, `tiff`). Other formats Immich
-accepts that the sidecar cannot decode—HEIC/HEIF (`heic`, `heif`, `hif`), WebP, AVIF,
-JXL, JPEG 2000 (`jp2`), Photoshop (`psd`), SVG, and camera RAW formats (`nef`, `cr2`,
+accepts that the sidecar cannot decode—HEIC/HEIF (`heic`, `heif`, `hif`), WebP
+(`webp`), AVIF (`avif`), JXL (`jxl`), JPEG 2000 (`jp2`), Photoshop (`psd`), SVG
+(`svg`), and camera RAW formats (`nef`, `cr2`,
 `cr3`, `arw`, `dng`, `rw2`, `orf`, `raf`, `pef`, `srw`, `3fr`, `ari`, `cap`, `cin`,
 `crw`, `dcr`, `erf`, `fff`, `iiq`, `k25`, `kdc`, `mrw`, `nrw`, `ori`, `raw`, `rwl`,
 `sr2`, `srf`, `x3f`)—are excluded by default through `CURATOR_EXCLUDED_EXTENSIONS`;
