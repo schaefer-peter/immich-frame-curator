@@ -51,7 +51,9 @@ public interface CuratorConfig {
     @WithDefault("true")
     boolean excludeScreenshots();
 
-    @WithDefault("nef,cr2,cr3,arw,dng,rw2,orf,raf,pef,srw,heic,heif,webp,avif,jxl")
+    @WithDefault(
+            "nef,cr2,cr3,arw,dng,rw2,orf,raf,pef,srw,3fr,ari,cap,cin,crw,dcr,erf,fff,"
+                    + "iiq,k25,kdc,mrw,nrw,ori,raw,rwl,sr2,srf,x3f,heic,heif,hif,webp,avif,jxl,jp2,psd,svg")
     List<String> excludedExtensions();
 
     @WithDefault("800")

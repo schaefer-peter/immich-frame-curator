@@ -386,6 +386,28 @@ test_compose_requires_explicit_adapter_and_sidecar_read_only_staging() {
   fi
 }
 
+test_excluded_extensions_defaults_match_across_config_compose_and_readme() {
+  local properties_file="$REPO_ROOT/curator/src/main/resources/application.properties"
+  local properties_default compose_default readme_default
+  properties_default="$(sed -n 's/^curator\.excluded-extensions=\${CURATOR_EXCLUDED_EXTENSIONS:\(.*\)}$/\1/p' "$properties_file")"
+  compose_default="$(sed -n 's/^.*CURATOR_EXCLUDED_EXTENSIONS: "\${CURATOR_EXCLUDED_EXTENSIONS:-\(.*\)}"$/\1/p' "$COMPOSE_FILE")"
+  readme_default="$(sed -n 's/^| `CURATOR_EXCLUDED_EXTENSIONS` | `\([^`]*\)` |.*/\1/p' "$REPO_ROOT/README.md")"
+  if [[ -z "$properties_default" || -z "$compose_default" || -z "$readme_default" ]]; then
+    fail "could not read CURATOR_EXCLUDED_EXTENSIONS default from properties, compose, or README"
+  fi
+  if [[ "$properties_default" != "$compose_default" ]]; then
+    fail "compose CURATOR_EXCLUDED_EXTENSIONS default differs from application.properties"
+  fi
+  if [[ "$properties_default" != "$readme_default" ]]; then
+    fail "README CURATOR_EXCLUDED_EXTENSIONS default differs from application.properties"
+  fi
+  for extension in hif jp2 psd svg 3fr raw x3f; do
+    if [[ ",$properties_default," != *",$extension,"* ]]; then
+      fail "CURATOR_EXCLUDED_EXTENSIONS default is missing $extension"
+    fi
+  done
+}
+
 run_test missing_manifest_and_new_batch_runs_post_sidecar test_missing_manifest_and_new_batch_runs_post_sidecar
 run_test open_batch_retry_then_curator_exit_3_is_expected_skip test_open_batch_retry_then_curator_exit_3_is_expected_skip
 run_test partial_pre_sidecar_then_curator_exit_3_returns_partial test_partial_pre_sidecar_then_curator_exit_3_returns_partial
@@ -401,6 +423,7 @@ run_test curator_flags_are_forwarded test_curator_flags_are_forwarded
 run_test discard_open_batch_skips_failing_pre_sidecar_and_reaches_curator test_discard_open_batch_skips_failing_pre_sidecar_and_reaches_curator
 run_test discard_open_batch_still_fails_when_curator_fails test_discard_open_batch_still_fails_when_curator_fails
 run_test compose_requires_explicit_adapter_and_sidecar_read_only_staging test_compose_requires_explicit_adapter_and_sidecar_read_only_staging
+run_test excluded_extensions_defaults_match_across_config_compose_and_readme test_excluded_extensions_defaults_match_across_config_compose_and_readme
 run_test wrapper_honors_custom_dotenv_host_dirs test_wrapper_honors_custom_dotenv_host_dirs
 run_test wrapper_does_not_export_default_host_dirs_to_compose test_wrapper_does_not_export_default_host_dirs_to_compose
 

@@ -15,6 +15,7 @@ import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3UploadRequest;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3UploadResult;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3Uploader;
 import dev.schaefer.immich.manifest.AtomicFiles;
+import dev.schaefer.immich.sidecar.application.Sleeper;
 import dev.schaefer.immich.sidecar.config.SecretRedactor;
 import dev.schaefer.immich.sidecar.domain.ErrorMessages;
 import dev.schaefer.immich.sidecar.domain.PreparedImage;
@@ -79,6 +80,8 @@ public final class AuraApiUploadAdapter implements UploadPort {
     private final AuraApiConfig config;
     private final AuraHttpClient httpClient;
     private final AuraS3Uploader s3Uploader;
+    private final long delayBetweenRemovalsMs;
+    private final Sleeper sleeper;
     private volatile String activeSessionUserId;
     private volatile String activeSessionAuthToken;
 
@@ -86,9 +89,23 @@ public final class AuraApiUploadAdapter implements UploadPort {
             AuraApiConfig config,
             AuraHttpClient httpClient,
             AuraS3Uploader s3Uploader) {
+        this(config, httpClient, s3Uploader, 0L, Sleeper.system());
+    }
+
+    public AuraApiUploadAdapter(
+            AuraApiConfig config,
+            AuraHttpClient httpClient,
+            AuraS3Uploader s3Uploader,
+            long delayBetweenRemovalsMs,
+            Sleeper sleeper) {
         this.config = Objects.requireNonNull(config, "config");
         this.httpClient = Objects.requireNonNull(httpClient, "httpClient");
         this.s3Uploader = Objects.requireNonNull(s3Uploader, "s3Uploader");
+        if (delayBetweenRemovalsMs < 0) {
+            throw new IllegalArgumentException("delayBetweenRemovalsMs must not be negative");
+        }
+        this.delayBetweenRemovalsMs = delayBetweenRemovalsMs;
+        this.sleeper = Objects.requireNonNull(sleeper, "sleeper");
     }
 
     @Override
@@ -171,6 +188,9 @@ public final class AuraApiUploadAdapter implements UploadPort {
             String firstError = null;
             boolean retryable = false;
             for (int index = 0; index < targets.size(); index++) {
+                if (index > 0 && delayBetweenRemovalsMs > 0) {
+                    sleeper.sleep(delayBetweenRemovalsMs);
+                }
                 CleanupAsset target = targets.get(index);
                 try {
                     removeAsset(session, target);

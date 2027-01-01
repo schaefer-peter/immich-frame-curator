@@ -12,6 +12,7 @@ import dev.schaefer.immich.curator.config.BatchLifecycleConfig;
 import dev.schaefer.immich.curator.config.CuratorConfig;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.inject.Inject;
+import java.util.Set;
 import org.eclipse.microprofile.rest.client.inject.RestClient;
 import org.junit.jupiter.api.Test;
 
@@ -58,5 +59,16 @@ class QuarkusConfigSmokeTest {
         assertEquals(1600, curatorConfig.preferredWidth());
         assertEquals(1200, curatorConfig.preferredHeight());
         assertEquals("replace-tracked", curatorConfig.cleanupPolicy());
+    }
+
+    @Test
+    void excludesAllImmichFormatsTheSidecarCannotDecodeByDefault() {
+        assertEquals(
+                Set.of(
+                        "nef", "cr2", "cr3", "arw", "dng", "rw2", "orf", "raf", "pef", "srw",
+                        "3fr", "ari", "cap", "cin", "crw", "dcr", "erf", "fff", "iiq", "k25",
+                        "kdc", "mrw", "nrw", "ori", "raw", "rwl", "sr2", "srf", "x3f",
+                        "heic", "heif", "hif", "webp", "avif", "jxl", "jp2", "psd", "svg"),
+                Set.copyOf(curatorConfig.excludedExtensions()));
     }
 }

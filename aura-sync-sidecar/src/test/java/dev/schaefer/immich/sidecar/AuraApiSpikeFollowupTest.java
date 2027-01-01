@@ -82,6 +82,80 @@ class AuraApiSpikeFollowupTest {
     }
 
     @Test
+    void cleanupPacesRemovalsBetweenTargetsWithConfiguredDelay() {
+        AuraApiConfig config = tokenConfig(tempDir.resolve("aura-token.json"));
+        List<String> attemptedLocalIdentifiers = new ArrayList<>();
+        FakeAuraHttpClient httpClient = new FakeAuraHttpClient(request -> {
+            String path = request.uri().getPath();
+            if (path.equals("/v5/frames.json")) {
+                return json(200, "{\"frames\":[{\"id\":\"frame-1\"}]}");
+            }
+            if (path.equals("/v5/frames/frame-1/remove_asset.json")) {
+                JsonNode body = objectMapper.readTree(request.body());
+                attemptedLocalIdentifiers.add(body.at("/assets/0/asset_local_identifier").asString());
+                return json(200, "{\"number_failed\":0}");
+            }
+            throw new AssertionError("Unexpected request: " + request.method() + " " + request.uri());
+        });
+        List<Long> sleeps = new ArrayList<>();
+        AuraApiUploadAdapter adapter = new AuraApiUploadAdapter(
+                config, httpClient, new FakeS3Uploader(), 1500L, sleeps::add);
+
+        CleanupOutcome outcome = adapter.cleanup(new CleanupRequest(
+                "aura",
+                List.of(
+                        new CleanupAsset("sink-1", "local-sink-1"),
+                        new CleanupAsset("sink-2", "local-sink-2"),
+                        new CleanupAsset("sink-3", "local-sink-3"))));
+
+        assertTrue(outcome.success());
+        assertEquals(Set.of("sink-1", "sink-2", "sink-3"), outcome.removedSinkAssetIds());
+        assertEquals(
+                List.of("local-sink-1", "local-sink-2", "local-sink-3"), attemptedLocalIdentifiers);
+        assertEquals(List.of(1500L, 1500L), sleeps);
+    }
+
+    @Test
+    void cleanupPacingSkipsSleepForSingleTargetOrAbort() {
+        AuraApiConfig config = tokenConfig(tempDir.resolve("aura-token.json"));
+        FakeAuraHttpClient singleTargetClient = new FakeAuraHttpClient(request -> {
+            if (request.uri().getPath().equals("/v5/frames.json")) {
+                return json(200, "{\"frames\":[{\"id\":\"frame-1\"}]}");
+            }
+            return json(200, "{\"number_failed\":0}");
+        });
+        List<Long> singleTargetSleeps = new ArrayList<>();
+        AuraApiUploadAdapter singleTargetAdapter = new AuraApiUploadAdapter(
+                config, singleTargetClient, new FakeS3Uploader(), 1500L, singleTargetSleeps::add);
+
+        CleanupOutcome single = singleTargetAdapter.cleanup(new CleanupRequest(
+                "aura", List.of(new CleanupAsset("sink-1", "local-sink-1"))));
+
+        assertTrue(single.success());
+        assertTrue(singleTargetSleeps.isEmpty(), singleTargetSleeps.toString());
+
+        FakeAuraHttpClient abortClient = new FakeAuraHttpClient(request -> {
+            if (request.uri().getPath().equals("/v5/frames.json")) {
+                return json(200, "{\"frames\":[{\"id\":\"frame-1\"}]}");
+            }
+            return json(429, "{\"error\":\"too many requests\"}");
+        });
+        List<Long> abortSleeps = new ArrayList<>();
+        AuraApiUploadAdapter abortAdapter = new AuraApiUploadAdapter(
+                config, abortClient, new FakeS3Uploader(), 1500L, abortSleeps::add);
+
+        CleanupOutcome aborted = abortAdapter.cleanup(new CleanupRequest(
+                "aura",
+                List.of(
+                        new CleanupAsset("sink-1", "local-sink-1"),
+                        new CleanupAsset("sink-2", "local-sink-2"))));
+
+        assertFalse(aborted.success());
+        assertTrue(aborted.retryable());
+        assertTrue(abortSleeps.isEmpty(), abortSleeps.toString());
+    }
+
+    @Test
     void cleanupWithNoTrackedIdsDoesNotCallApi() {
         AuraApiConfig config = tokenConfig(tempDir.resolve("aura-token.json"));
         FakeAuraHttpClient httpClient = new FakeAuraHttpClient(

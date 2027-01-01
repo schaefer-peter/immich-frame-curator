@@ -137,7 +137,7 @@ Curator defaults (from `curator/src/main/resources/application.properties`):
 | `CURATOR_INCLUDE_FAVORITES_ONLY` | `false` | Restrict selection to favorites |
 | `CURATOR_EXCLUDE_VIDEOS` | `true` | Exclude video assets |
 | `CURATOR_EXCLUDE_SCREENSHOTS` | `true` | Exclude screenshot assets by filename |
-| `CURATOR_EXCLUDED_EXTENSIONS` | `nef,cr2,cr3,arw,dng,rw2,orf,raf,pef,srw,heic,heif,webp,avif,jxl` | Comma-separated filename extensions to exclude |
+| `CURATOR_EXCLUDED_EXTENSIONS` | `nef,cr2,cr3,arw,dng,rw2,orf,raf,pef,srw,3fr,ari,cap,cin,crw,dcr,erf,fff,iiq,k25,kdc,mrw,nrw,ori,raw,rwl,sr2,srf,x3f,heic,heif,hif,webp,avif,jxl,jp2,psd,svg` | Comma-separated filename extensions to exclude |
 | `CURATOR_MIN_WIDTH` | `800` | Minimum width filter (portrait-aware) |
 | `CURATOR_MIN_HEIGHT` | `600` | Minimum height filter (portrait-aware) |
 | `CURATOR_PREFERRED_WIDTH` | `1600` | Preferred frame width (Aura Aspen: 1600 px) |
@@ -145,12 +145,17 @@ Curator defaults (from `curator/src/main/resources/application.properties`):
 | `CURATOR_CLEANUP_POLICY` | `replace-tracked` | Manifest cleanup policy: `replace-tracked` (default) or `none` |
 
 The sidecar decodes originals with Java ImageIO plus the TwelveMonkeys JPEG/TIFF
-plugins, so the supported original formats are JPEG, PNG, GIF, BMP, WBMP, and TIFF.
-HEIC/HEIF, WebP, AVIF, JXL, and camera RAW formats are excluded by default through
-`CURATOR_EXCLUDED_EXTENSIONS`; re-enabling an extension the sidecar cannot decode
-will make that item fail preparation and leave the batch partial until excluded or
-discarded. Assets with missing or non-positive dimensions are skipped during staging
-and removed from pending uploads instead of failing the curation run.
+plugins, so the supported original formats are JPEG (`jpg`, `jpeg`, `jpe`, `jfif`,
+`insp`, `mpo`), PNG, GIF, BMP, WBMP, and TIFF (`tif`, `tiff`). Other formats Immich
+accepts that the sidecar cannot decode—HEIC/HEIF (`heic`, `heif`, `hif`), WebP, AVIF,
+JXL, JPEG 2000 (`jp2`), Photoshop (`psd`), SVG, and camera RAW formats (`nef`, `cr2`,
+`cr3`, `arw`, `dng`, `rw2`, `orf`, `raf`, `pef`, `srw`, `3fr`, `ari`, `cap`, `cin`,
+`crw`, `dcr`, `erf`, `fff`, `iiq`, `k25`, `kdc`, `mrw`, `nrw`, `ori`, `raw`, `rwl`,
+`sr2`, `srf`, `x3f`)—are excluded by default through `CURATOR_EXCLUDED_EXTENSIONS`;
+re-enabling an extension the sidecar cannot decode will make that item fail
+preparation and leave the batch partial until excluded or discarded. Assets with
+missing or non-positive dimensions are excluded during selection, skipped defensively
+during staging, and removed from pending uploads instead of failing the curation run.
 
 CLI flags: `--dry-run` and `--discard-open-batch`.
 
@@ -162,7 +167,7 @@ Sidecar defaults (from `aura-sync-sidecar/src/main/resources/application.propert
 | `SIDECAR_STATE_DIR` | `/state` | Writable state volume (`sidecar/state.json`, `sidecar/run.lock`, `sidecar/aura-token.json`, `results/`) |
 | `SIDECAR_EXPORT_DIR` | `/export` | Writable manual-export volume |
 | `SIDECAR_ADAPTER` | unset | **Required explicitly**: `aura-api`, `manual-export`, or `dry-run` |
-| `SIDECAR_UPLOAD_DELAY_BETWEEN_ASSETS_MS` | `2000` | Sequential upload delay between assets |
+| `SIDECAR_UPLOAD_DELAY_BETWEEN_ASSETS_MS` | `2000` | Sequential delay between uploads and between cleanup `remove_asset` calls |
 | `SIDECAR_UPLOAD_MAX_ATTEMPTS` | `3` | Attempts per item on retryable failure |
 | `SIDECAR_UPLOAD_RETRY_BACKOFF_MS` | `2000,4000` | Retry backoff delays in milliseconds per retry; with default max attempts `3` the two reachable waits are `2 s` then `4 s` (configure `max-attempts=4` or a custom list to use a third `8 s` delay) |
 | `SIDECAR_CLEANUP_MIN_SUCCESS_RATIO` | `1.0` | Batch acceptance/cleanup threshold in `[0, 1]`; `0` disables cleanup and requires 100% acceptance |
@@ -378,7 +383,9 @@ workflow revision/latest gating rules.
   disables cleanup). Untracked frame content is never removed. Permanent per-asset
   `remove_asset` failures do not stop later targets; auth, network, and rate-limit
   failures abort and retry remaining targets with the configured attempt/backoff
-  settings. Batch status is based on upload acceptance only: a cleanup failure keeps
+  settings. Cleanup removals are paced by
+  `SIDECAR_UPLOAD_DELAY_BETWEEN_ASSETS_MS`. Batch status is based on upload
+  acceptance only: a cleanup failure keeps
   an accepted batch `success` (exit `0`) while recording `cleanupStatus=failed` and
   `cleanupError`, logging the failure, and retaining unremoved tracking records so the
   next sidecar run retries cleanup only—without re-uploading failed/skipped items—and

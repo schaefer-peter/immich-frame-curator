@@ -187,9 +187,6 @@ public class SidecarService {
         }
 
         Optional<BatchResult> existing = dryRun ? Optional.empty() : productionResult;
-        if (!dryRun && existing.isPresent() && shouldSkipExisting(existing.get())) {
-            return new SidecarRunResult(existing.get(), true);
-        }
         Map<String, BatchResultItem> existingItems = new LinkedHashMap<>();
         if (existing.isPresent()) {
             for (BatchResultItem existingItem : existing.get().items()) {

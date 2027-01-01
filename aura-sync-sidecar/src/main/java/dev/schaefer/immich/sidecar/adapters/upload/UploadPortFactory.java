@@ -3,6 +3,7 @@ package dev.schaefer.immich.sidecar.adapters.upload;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraApiConfig;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.DefaultAuraS3Uploader;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.JdkAuraHttpClient;
+import dev.schaefer.immich.sidecar.application.Sleeper;
 import dev.schaefer.immich.sidecar.config.SidecarConfig;
 import dev.schaefer.immich.sidecar.ports.UploadPort;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -97,7 +98,13 @@ public class UploadPortFactory {
                             + "; no fallback is performed.",
                     failure);
         }
+        long removalDelayMs =
+                config.upload() == null ? 0L : config.upload().delayBetweenAssetsMs();
         return new AuraApiUploadAdapter(
-                auraConfig, new JdkAuraHttpClient(), new DefaultAuraS3Uploader());
+                auraConfig,
+                new JdkAuraHttpClient(),
+                new DefaultAuraS3Uploader(),
+                removalDelayMs,
+                Sleeper.system());
     }
 }

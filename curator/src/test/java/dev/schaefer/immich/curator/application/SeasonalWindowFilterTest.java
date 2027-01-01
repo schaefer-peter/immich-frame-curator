@@ -120,21 +120,38 @@ class SeasonalWindowFilterTest {
 
     @Test
     void excludesUndecodableOriginalFormatsByDefault() {
+        List<String> excludedExtensions = List.of(
+                "nef", "cr2", "cr3", "arw", "dng", "rw2", "orf", "raf", "pef", "srw",
+                "3fr", "ari", "cap", "cin", "crw", "dcr", "erf", "fff", "iiq", "k25",
+                "kdc", "mrw", "nrw", "ori", "raw", "rwl", "sr2", "srf", "x3f",
+                "heic", "heif", "hif", "webp", "avif", "jxl", "jp2", "psd", "svg");
+        List<String> decodableExtensions = List.of(
+                "jpg", "jpeg", "jpe", "jfif", "insp", "mpo",
+                "png", "gif", "bmp", "wbmp", "tif", "tiff");
         SeasonalWindowFilter filter = new SeasonalWindowFilter(14, false, true, null, null);
-        List<ImmichAsset> assets = List.of(
-                assetWithFileName("heic", "IMG_0001.HEIC"),
-                assetWithFileName("heif", "IMG_0002.heif"),
-                assetWithFileName("webp", "IMG_0003.webp"),
-                assetWithFileName("avif", "IMG_0004.avif"),
-                assetWithFileName("jxl", "IMG_0005.jxl"),
-                assetWithFileName("jpg", "IMG_0006.jpg"),
-                assetWithFileName("png", "IMG_0007.png"));
+        List<ImmichAsset> assets = new java.util.ArrayList<>();
+        int index = 0;
+        for (String extension : excludedExtensions) {
+            String suffix = index++ % 2 == 0 ? extension.toUpperCase(java.util.Locale.ROOT) : extension;
+            assets.add(assetWithFileName("excluded-" + extension, "IMG_" + index + "." + suffix));
+        }
+        for (String extension : decodableExtensions) {
+            String suffix = index++ % 2 == 0 ? extension.toUpperCase(java.util.Locale.ROOT) : extension;
+            assets.add(assetWithFileName("allowed-" + extension, "IMG_" + index + "." + suffix));
+        }
 
         List<ImmichAsset> filtered = filter.filter(assets, TARGET_DATE);
 
         assertEquals(
-                List.of("jpg", "png"),
+                decodableExtensions.stream().map(extension -> "allowed-" + extension).toList(),
                 filtered.stream().map(ImmichAsset::id).toList());
+        assertEquals(
+                decodableExtensions.stream()
+                        .map(extension -> "allowed-" + extension)
+                        .collect(Collectors.toSet()),
+                filter.score(assets, REFERENCE).stream()
+                        .map(scored -> scored.asset().id())
+                        .collect(Collectors.toSet()));
     }
 
     @Test
@@ -210,7 +227,7 @@ class SeasonalWindowFilterTest {
     }
 
     @Test
-    void appliesMinimumResolutionPortraitAwareAndAllowsUnknownDimensions() {
+    void rejectsUnknownOrNonPositiveDimensionsAndAppliesMinimumResolution() {
         SeasonalWindowFilter filter = new SeasonalWindowFilter(14, false, true, 800, 600);
         ImmichAsset landscape = new ImmichAsset(
                 "landscape", "IMAGE", "landscape.jpg", SEASON_INSTANT, false, false, false, 1600, 1200);
@@ -218,13 +235,25 @@ class SeasonalWindowFilterTest {
                 "portrait", "IMAGE", "portrait.jpg", SEASON_INSTANT, false, false, false, 1200, 1600);
         ImmichAsset tooSmall = new ImmichAsset(
                 "small", "IMAGE", "small.jpg", SEASON_INSTANT, false, false, false, 640, 480);
-        ImmichAsset unknown = new ImmichAsset(
-                "unknown", "IMAGE", "unknown.jpg", SEASON_INSTANT, false, false, false, 0, 0);
+        ImmichAsset zero = new ImmichAsset(
+                "zero", "IMAGE", "zero.jpg", SEASON_INSTANT, false, false, false, 0, 0);
+        ImmichAsset negative = new ImmichAsset(
+                "negative", "IMAGE", "negative.jpg", SEASON_INSTANT, false, false, false, -10, 100);
+        ImmichAsset missing = new ImmichAsset(
+                "missing", "IMAGE", "missing.jpg", SEASON_INSTANT, false, false, false, null, null);
 
         assertTrue(filter.matches(landscape, TARGET_DATE));
         assertTrue(filter.matches(portrait, TARGET_DATE));
         assertFalse(filter.matches(tooSmall, TARGET_DATE));
-        assertTrue(filter.matches(unknown, TARGET_DATE));
+        assertFalse(filter.matches(zero, TARGET_DATE));
+        assertFalse(filter.matches(negative, TARGET_DATE));
+        assertFalse(filter.matches(missing, TARGET_DATE));
+
+        SeasonalWindowFilter withoutMinimum = new SeasonalWindowFilter(14, false, true, null, null);
+        assertTrue(withoutMinimum.matches(landscape, TARGET_DATE));
+        assertFalse(withoutMinimum.matches(zero, TARGET_DATE));
+        assertFalse(withoutMinimum.matches(negative, TARGET_DATE));
+        assertFalse(withoutMinimum.matches(missing, TARGET_DATE));
     }
 
     private static ImmichAsset assetWithFileName(String id, String fileName) {

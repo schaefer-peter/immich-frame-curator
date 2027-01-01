@@ -32,7 +32,9 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
             List.of("screenshot", "screen_shot", "screen shot", "bildschirmfoto");
     private static final List<String> DEFAULT_EXCLUDED_EXTENSIONS = List.of(
             "nef", "cr2", "cr3", "arw", "dng", "rw2", "orf", "raf", "pef", "srw",
-            "heic", "heif", "webp", "avif", "jxl");
+            "3fr", "ari", "cap", "cin", "crw", "dcr", "erf", "fff", "iiq", "k25",
+            "kdc", "mrw", "nrw", "ori", "raw", "rwl", "sr2", "srf", "x3f",
+            "heic", "heif", "hif", "webp", "avif", "jxl", "jp2", "psd", "svg");
 
     private final int windowDays;
     private final boolean includeFavoritesOnly;
@@ -185,7 +187,8 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
                     excludedExtensionsSkipped);
         }
         if (lowResolutionSkipped > 0) {
-            LOG.infof("Skipped %d low-resolution asset(s)", lowResolutionSkipped);
+            LOG.infof(
+                    "Skipped %d low-resolution or unknown-dimension asset(s)", lowResolutionSkipped);
         }
         return scored.stream()
                 .sorted(Comparator.comparingDouble(ScoredAsset::score)
@@ -215,12 +218,12 @@ public class SeasonalWindowFilter implements TimeWindowScorer {
     }
 
     private boolean meetsMinimumResolution(ImmichAsset asset) {
-        if (minWidth == null || minHeight == null) {
-            return true;
-        }
         Integer width = asset.width();
         Integer height = asset.height();
         if (width == null || height == null || width <= 0 || height <= 0) {
+            return false;
+        }
+        if (minWidth == null || minHeight == null) {
             return true;
         }
         int shorterSide = Math.min(width, height);
