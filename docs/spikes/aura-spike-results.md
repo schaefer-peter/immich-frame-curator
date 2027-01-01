@@ -149,7 +149,7 @@ Use `PASS`, `FAIL`, `PARTIAL`, `BLOCKED`, or `NOT RUN` for each result.
 | Error envelope shapes captured | `update_taken_at_date` success wrapper `{"asset": {...}, "analytics_optout": false}`; no 4xx/5xx error envelope observed. |
 | Rate-limit/anti-abuse observations | No 401/475/429 observed. Client-side write-budget pacing was observed (~160 s wait before first upload chunk; 2 tokens for `select_asset` + `batch_update`). |
 | Client-identity notes (user-agent/device ID, masked) | pushframe 5.1.42 provisioned a unique `DEVICE_IDENTIFIER`; default user agent `Aura/4.7.4271 (Android 36; Client)`; exact device ID not committed. |
-| Deviations/notes | 401/475/429 behavior remains unverified; rely on pushframe/community notes and implement conservative retry/backoff. |
+| Deviations/notes | 401/475/429 behavior remains unverified; rely on pushframe/community notes and implement conservative retry/backoff. Follow-up manual verification plan/checklist for #41: [`aura-error-token-verification.md`](aura-error-token-verification.md) (**PENDING — not yet run**). |
 
 ## 5. Request/response capture matrix for the Java adapter
 
