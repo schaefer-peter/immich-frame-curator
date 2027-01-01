@@ -121,6 +121,9 @@ jobs:
       - name: Run cron wrapper tests
         run: bash scripts/test-run-curation.sh
 
+      - name: Run AI review script tests
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+
       - name: Test source revision resolution
         run: bash scripts/test-resolve-source-revision.sh
 

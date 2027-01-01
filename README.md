@@ -32,7 +32,7 @@ spike runbook.
 | `scripts/test-run-curation.sh` | Automated wrapper tests with fake curator/sidecar commands |
 | `scripts/verify-e2e.sh` | Fixture-based sidecar dry-run/manual-export end-to-end verification |
 | `docker-compose.yml` | One-shot `curator` and `sidecar` services with shared volumes |
-| `.github/workflows/` | CI tests/image checks and GHCR publishing workflows |
+| `.github/workflows/` | CI tests/image checks, GHCR publishing, and opt-in AI review workflows |
 
 ## Build and test
 
@@ -80,6 +80,84 @@ its observed behavior and deviations are recorded in
 tests and this script remain fixture/fake-only and make no live Aura calls. The spike
 did not observe 401/475/429 error response shapes (T8), so those paths remain based
 on conservative community observations.
+
+## AI code review
+
+Local dedicated-model review is the primary review gate. GitHub AI review is
+opt-in only and never runs automatically on pull request events. Start it for a
+pull request by one of:
+
+- Commenting `/ai-review` (case-insensitive), optionally followed by a single
+  space and arguments (for example `/ai-review focus on concurrency`). The
+  workflow and script enforce the same contract: exact `/ai-review` or
+  `/ai-review <arguments>`; newline/tab separators, leading whitespace, and
+  similar commands such as `/ai-reviewer` are ignored. Only `OWNER`, `MEMBER`,
+  or `COLLABORATOR` comments trigger it (`MEMBER` does not necessarily imply
+  repository write access).
+- Adding the `ai-review` label to a non-draft pull request whose head branch is
+  in this repository (fork and Dependabot pull requests are skipped on this
+  path). Re-running via the label requires removing the `ai-review` label and
+  adding it again, since the workflow only listens for the `labeled` event.
+- Running the `AI Code Review` workflow manually from the Actions tab with the
+  required `pr_number` input.
+
+The comment and manual `workflow_dispatch` paths intentionally may review fork
+and Dependabot pull requests when triggered by an authorized user; only the
+label path excludes them. The workflow always checks out `.github/scripts` from
+the base/default branch only, so no pull request code is executed, and it
+updates one marked PR comment rather than posting a new comment on every run
+(comment lookup is paginated so busy pull requests do not get duplicate marked
+comments). It uses least-privilege permissions: `contents: read` and
+`pull-requests: write` (enough to read PR metadata/diff and post or update the
+review comment without `contents: write` or `issues: write`). Concurrency is
+scoped to the `review` job so unrelated comments or labels do not cancel an
+active review.
+
+Binary and generated files are filtered out. The remaining diff is split into
+file-boundary chunks of at most `MAX_DIFF_CHARS` (default `80000`); chunks
+continued from an oversized file start with an explicit continuation marker and
+repeat the file header and current hunk header (the `@@` line numbers refer to
+the original file positions, and the prompt tells the model so), and that
+context counts against the chunk limit (a limit too small to fit the context
+fails clearly). Every chunk up to `MAX_REVIEW_CHUNKS` (default `15`, about 1.2M
+characters at the default chunk size) is reviewed without silent truncation.
+If a diff exceeds that cap, the comment is explicitly marked as a partial
+review and states how many chunks/characters were not reviewed. Partial reviews
+caused only by `MAX_REVIEW_CHUNKS` still exit 0; a partial review with any
+failed, timed-out, or skipped chunk exits non-zero so the workflow is not
+green. If an individual chunk fails, completed chunks are still published and
+marked partial with the failed chunk indices listed; the PR comment shows only
+a short safe status (for example `OpenRouter request failed (HTTP 401)` or
+`unexpected review error`), while full provider/account diagnostics are written
+to stderr and the workflow job summary. If the model stops at its token limit
+(`finish_reason: length`), the chunk reply is treated as incomplete even when
+some text was returned and is marked failed with the safe status `model
+response hit token limit`, so no silently truncated chunk review is published
+and the run exits non-zero. OpenRouter HTTP 401/402/403 failures are treated as
+fatal and abort all remaining chunks immediately. An overall
+`REVIEW_DEADLINE_SECONDS` deadline (default `3300`, under the 60-minute job
+timeout) is checked before each chunk; once it expires, remaining chunks are
+marked as timed out, completed chunks are published as a partial review, and
+the run exits non-zero. If all chunks fail or publishing fails, the workflow
+fails clearly without posting. The complete review is written to the workflow
+job summary before comment lookup and publishing, so a lookup or publish
+failure still leaves the full review in the summary. GitHub comment bodies are
+limited to 65,536 characters; longer reviews are truncated in the PR comment
+(closing any open Markdown code fence before the truncation notice and footer)
+with a notice, and each chunk closes an open fence before the next chunk or
+footer. The PR head SHA is always the live head verified around the diff fetch
+(retrying once if the head moved; stale event payload SHAs are never used) so
+the comment SHA matches the reviewed diff. Pull requests whose diff exceeds
+GitHub's own diff API limits (300 files or 20,000 lines) cannot be fetched
+through the diff media type; the workflow then fails with an actionable message
+pointing to the local review instead. Required secret: `OPENROUTER_API_KEY`;
+optional repository variables: `OPENROUTER_MODEL` (default
+`anthropic/claude-haiku-5.5`), `OPENROUTER_MAX_TOKENS` (default
+`8000`), `MAX_DIFF_CHARS`, `MAX_REVIEW_CHUNKS`, and `REVIEW_DEADLINE_SECONDS`.
+Unset or empty variables use the defaults defined in `.github/scripts/ai_review.py`
+(the workflow passes repository variables through without duplicating them).
+The CI `scripts` job runs the review script unit tests:
+`python3 -m unittest discover -s .github/scripts -p 'test_*.py'`.
 
 ## Container images
 
