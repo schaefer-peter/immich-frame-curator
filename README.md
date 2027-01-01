@@ -174,13 +174,31 @@ The CI `scripts` job runs the review script unit tests:
 
 Both publish workflows are gated on a successful CI run for `main` (`workflow_run`
 completion of the `CI` workflow with conclusion `success` and push event, checking out
-the CI commit's `head_sha`) and can also be triggered manually with `workflow_dispatch`
-on a chosen ref. They log in to GHCR with `GITHUB_TOKEN` and push `sha-<short>` tags
-computed from that checked-out commit's SHA. `latest` is pushed only for a successful
-`main` push CI `workflow_run` whose checked-out SHA is still the current head of the
-default branch, so manual dispatches never tag `latest` and re-running an older CI run
-cannot move `latest` backwards. Pull requests never trigger image publishing; CI builds
-both images without pushing to validate the Containerfiles.
+the CI commit's `head_sha`), can also be triggered by pushing a `v*` tag, and can be
+triggered manually with `workflow_dispatch` on a chosen ref. They log in to GHCR with
+`GITHUB_TOKEN` and push `sha-<short>` tags computed from that checked-out commit's SHA.
+Pushing a `v*` tag additionally publishes a release tag equal to the git tag name (for
+example `v1.2.3`); manual dispatches never publish release tags. `latest` is pushed only
+for a successful `main` push CI `workflow_run` whose checked-out SHA is still the
+current head of the default branch, so manual dispatches and tag pushes never tag
+`latest` and re-running an older CI run cannot move `latest` backwards. Pull requests
+never trigger image publishing; CI builds both images without pushing to validate the
+Containerfiles.
+
+### Cutting a tag-based image release
+
+Tag a commit that has already passed CI on `main`, then push the tag:
+
+```bash
+git tag v1.2.3
+git push origin v1.2.3
+```
+
+Tags matching `v*` trigger both publish workflows directly (tags without the `v`
+prefix are ignored). Each workflow publishes the version tag derived from the git tag
+(`v1.2.3` in this example) plus its `sha-<short>` tag, and leaves `latest` untouched.
+Re-running the manual `workflow_dispatch` path still works and publishes only the
+`sha-<short>` tag.
 
 Local image builds from the repository root:
 
@@ -410,7 +428,7 @@ negative tests in `scripts/test-config-parity.sh`) runs in CI and checks default
 fixed service overrides, Containerfile `ENV` defaults, README, and `.env.example`;
 `scripts/verify-e2e.sh` runs in CI against the built sidecar jar with synthetic
 fixtures only, and `scripts/test-resolve-source-revision.sh` covers the publish
-workflow revision/latest gating rules.
+workflow revision, tag-release, and latest gating rules.
 
 ## Batch lifecycle, results, and retention
 
