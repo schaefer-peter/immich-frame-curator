@@ -1,5 +1,10 @@
+import com.github.spotbugs.snom.Confidence
+import com.github.spotbugs.snom.Effort
+
 plugins {
     java
+    checkstyle
+    id("com.github.spotbugs")
     id("io.quarkus") version "4.0.2.1"
 }
 
@@ -35,4 +40,45 @@ tasks.withType<JavaCompile>().configureEach {
 tasks.test {
     useJUnitPlatform()
     systemProperty("java.util.logging.manager", "org.jboss.logmanager.LogManager")
+}
+
+checkstyle {
+    toolVersion = "14.6.0"
+    configFile = file("config/checkstyle/checkstyle.xml")
+    maxWarnings = 0
+}
+
+tasks.withType<Checkstyle>().configureEach {
+    ignoreFailures = false
+    reports {
+        xml.required.set(true)
+        html.required.set(true)
+    }
+}
+
+spotbugs {
+    toolVersion = "4.10.5"
+    effort = Effort.valueOf("MAX")
+    reportLevel = Confidence.valueOf("MEDIUM")
+    excludeFilter = file("config/spotbugs/exclude.xml")
+}
+
+tasks.withType<com.github.spotbugs.snom.SpotBugsTask>().configureEach {
+    ignoreFailures = false
+}
+
+tasks.named<com.github.spotbugs.snom.SpotBugsTask>("spotbugsMain") {
+    reports {
+        create("html") {
+            required.set(true)
+        }
+        create("xml") {
+            required.set(true)
+        }
+    }
+}
+
+// Production code is analyzed only; test code is covered by Checkstyle and JUnit.
+tasks.named<com.github.spotbugs.snom.SpotBugsTask>("spotbugsTest") {
+    enabled = false
 }
