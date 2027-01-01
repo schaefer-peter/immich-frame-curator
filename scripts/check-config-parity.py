@@ -84,10 +84,6 @@ JAVA_CONSTANT_DEFAULTS = (
         "number",
     ),
 )
-CONTAINERFILES = (
-    "curator/Containerfile.jvm",
-    "aura-sync-sidecar/Containerfile.jvm",
-)
 CURATOR_CONTAINER_ENV = ("CURATOR_STAGING_DIR", "CURATOR_STATE_FILE")
 SIDECAR_CONTAINER_ENV = ("SIDECAR_STAGING_DIR", "SIDECAR_STATE_DIR", "SIDECAR_EXPORT_DIR")
 HOST_DIR_VARS = ("STAGING_HOST_DIR", "STATE_HOST_DIR", "EXPORT_HOST_DIR")
@@ -415,24 +411,25 @@ def check_java_constant_defaults(
                 f"application.properties {prop} ({expected})"
             )
 
-    sidecar_source = sources.get(SIDECAR_SETTINGS_FILE)
-    if sidecar_source is not None:
+    for relative, source in sources.items():
+        if source is None:
+            continue
         known = {
             constant
-            for _, relative, constant, _, _ in JAVA_CONSTANT_DEFAULTS
-            if relative == SIDECAR_SETTINGS_FILE
+            for _, entry_file, constant, _, _ in JAVA_CONSTANT_DEFAULTS
+            if entry_file == relative
         }
         declared = set(
             re.findall(
                 r"\bstatic\s+final\s+[\w<>?,\s]+\s+(DEFAULT_[A-Z0-9_]+)\s*=",
-                sidecar_source,
+                source,
             )
         )
         unknown = sorted(declared - known)
         if unknown:
+            label = "SidecarRunSettings" if relative == SIDECAR_SETTINGS_FILE else relative
             errors.append(
-                "SidecarRunSettings constants not covered by parity checker: "
-                + ", ".join(unknown)
+                f"{label} constants not covered by parity checker: " + ", ".join(unknown)
             )
 
 
@@ -512,7 +509,12 @@ def parse_compose(compose_text: str, errors: list[str]) -> ComposeConfig:
                 errors.append(
                     f"docker-compose.yml env {key} must use explicit :- default or :? required interpolation"
                 )
-        elif "${" not in value:
+        elif "${" in value:
+            errors.append(
+                f"docker-compose.yml env {key} uses unsupported interpolation {value}; "
+                "expected ${VAR:-default} or ${VAR:?...}"
+            )
+        else:
             fixed_env[key] = value
     if "CURATOR_EXCLUDED_EXTENSIONS" not in compose_defaults:
         errors.append("could not read CURATOR_EXCLUDED_EXTENSIONS default from docker-compose.yml")

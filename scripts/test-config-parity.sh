@@ -244,6 +244,12 @@ test_compose_unquoted_or_missing_default_drift_is_reported() {
     "$fixture/docker-compose.yml"
   run_checker "$fixture"
   assert_checker_reports "must use explicit :- default or :? required interpolation"
+
+  fixture="$(make_fixture compose-unsupported-interpolation-drift)"
+  sed -i 's|CURATOR_BATCH_SIZE: "${CURATOR_BATCH_SIZE:-30}"|CURATOR_BATCH_SIZE: "${CURATOR_BATCH_SIZE-40}"|' \
+    "$fixture/docker-compose.yml"
+  run_checker "$fixture"
+  assert_checker_reports "uses unsupported interpolation"
 }
 
 test_fixed_compose_containerfile_and_readme_drift_is_reported() {
