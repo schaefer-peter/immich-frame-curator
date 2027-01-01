@@ -134,6 +134,11 @@ class SidecarSettingsTest {
             }
 
             @Override
+            public SidecarConfig.Presentation presentation() {
+                return invalidRatioConfig.presentation();
+            }
+
+            @Override
             public SidecarConfig.Aura aura() {
                 return invalidRatioConfig.aura();
             }

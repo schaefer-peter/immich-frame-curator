@@ -22,6 +22,7 @@ import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3UploadResult;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3Uploader;
 import dev.schaefer.immich.sidecar.domain.LocalIdentifiers;
 import dev.schaefer.immich.sidecar.domain.PreparedImage;
+import dev.schaefer.immich.sidecar.domain.PresentationMode;
 import dev.schaefer.immich.sidecar.ports.CleanupOutcome;
 import dev.schaefer.immich.sidecar.ports.CleanupRequest;
 import dev.schaefer.immich.sidecar.ports.UploadOutcome;
@@ -68,6 +69,7 @@ class AuraApiUploadAdapterTest {
                     "{\"ids\":[\"sink-123\"],\"successes\":[{\"local_identifier\":\""
                             + LOCAL_IDENTIFIER
                             + "\",\"id\":\"sink-123\"}]}");
+            case "/v5/assets/crop.json" -> json(200, "{\"asset\":{\"id\":\"sink-123\"}}");
             default -> throw new AssertionError("Unexpected request: " + request.method() + " " + request.uri());
         });
         FakeS3Uploader s3Uploader = new FakeS3Uploader();
@@ -81,7 +83,7 @@ class AuraApiUploadAdapterTest {
         assertEquals("aura-api", adapter.adapterName());
 
         List<AuraHttpRequest> requests = ((FakeAuraHttpClient) httpClient).requests;
-        assertEquals(3, requests.size());
+        assertEquals(4, requests.size());
         AuraHttpRequest frames = requests.get(0);
         assertEquals("GET", frames.method());
         assertEquals("https://api.pushd.com/v5/frames.json", frames.uri().toString());
@@ -122,6 +124,152 @@ class AuraApiUploadAdapterTest {
         assertEquals(1600, asset.get("width").asInt());
         assertEquals(1200, asset.get("height").asInt());
         assertEquals("public.jpeg", asset.get("data_uti").asString());
+    }
+
+    @Test
+    void uploadAppliesLandscapeCropPresentationByDefaultWithoutForcedDisplay() throws IOException {
+        AuraApiConfig config = tokenConfig();
+        FakeAuraHttpClient httpClient = new FakeAuraHttpClient(request -> switch (request.uri().getPath()) {
+            case "/v5/frames.json" -> json(200, "{\"frames\":[{\"id\":\"frame-1\"}]}");
+            case "/v5/frames/frame-1/select_asset.json" -> json(200, "{\"number_failed\":0}");
+            case "/v5/assets/batch_update.json" -> json(
+                    200,
+                    "{\"successes\":[{\"local_identifier\":\""
+                            + LOCAL_IDENTIFIER
+                            + "\",\"id\":\"sink-123\"}]}");
+            case "/v5/assets/crop.json" -> json(200, "{\"asset\":{\"id\":\"sink-123\"}}");
+            default -> throw new AssertionError("Unexpected request: " + request.method() + " " + request.uri());
+        });
+        AuraApiUploadAdapter adapter = new AuraApiUploadAdapter(config, httpClient, new FakeS3Uploader());
+
+        UploadOutcome outcome = adapter.upload(uploadRequest(1600, 900));
+
+        assertEquals(ItemStatus.UPLOADED, outcome.status());
+        assertEquals("sink-123", outcome.sinkAssetId());
+        List<AuraHttpRequest> requests = httpClient.requests;
+        assertEquals(4, requests.size());
+        assertTrue(requests.stream().noneMatch(request -> request.uri().getPath().contains("goto")),
+                "must not call goto/show-first");
+        assertTrue(requests.stream().noneMatch(request -> request.uri().getPath().contains("show")),
+                "must not call goto/show-first");
+        AuraHttpRequest crop = requests.get(3);
+        assertEquals("POST", crop.method());
+        assertEquals("https://api.pushd.com/v5/assets/crop.json", crop.uri().toString());
+        assertEquals("user-1", crop.headers().get("x-user-id"));
+        assertEquals("token-secret", crop.headers().get("x-token-auth"));
+        assertEquals("application/json", crop.headers().get("content-type"));
+        JsonNode body = objectMapper.readTree(crop.body());
+        assertEquals("sink-123", body.get("id").asString());
+        assertEquals(LOCAL_IDENTIFIER, body.get("local_identifier").asString());
+        assertEquals("user-1", body.get("user_id").asString());
+        assertEquals(0, body.get("rotation_cw").asInt());
+        String expectedCrop = "0.1250,0.0000,0.7500,1.0000";
+        assertEquals(expectedCrop, body.get("user_landscape_rect").asString());
+        assertEquals(expectedCrop, body.get("user_landscape_16_10_rect").asString());
+        assertEquals(expectedCrop, body.get("user_portrait_rect").asString());
+        assertEquals(expectedCrop, body.get("user_portrait_4_5_rect").asString());
+    }
+
+    @Test
+    void uploadAppliesPortraitAndSquareFitPresentationByDefault() throws IOException {
+        for (int[] dimensions : List.of(new int[] {900, 1600}, new int[] {1200, 1200})) {
+            AuraApiConfig config = tokenConfig();
+            FakeAuraHttpClient httpClient = new FakeAuraHttpClient(request -> switch (request.uri().getPath()) {
+                case "/v5/frames.json" -> json(200, "{\"frames\":[{\"id\":\"frame-1\"}]}");
+                case "/v5/frames/frame-1/select_asset.json" -> json(200, "{\"number_failed\":0}");
+                case "/v5/assets/batch_update.json" -> json(
+                        200,
+                        "{\"successes\":[{\"local_identifier\":\""
+                                + LOCAL_IDENTIFIER
+                                + "\",\"id\":\"sink-123\"}]}");
+                case "/v5/assets/crop.json" -> json(200, "{\"asset\":{\"id\":\"sink-123\"}}");
+                default -> throw new AssertionError("Unexpected request: " + request.method() + " " + request.uri());
+            });
+            AuraApiUploadAdapter adapter = new AuraApiUploadAdapter(config, httpClient, new FakeS3Uploader());
+
+            UploadOutcome outcome =
+                    adapter.upload(uploadRequest(dimensions[0], dimensions[1]));
+
+            assertEquals(ItemStatus.UPLOADED, outcome.status());
+            assertEquals(4, httpClient.requests.size());
+            JsonNode batchUpdateBody = objectMapper.readTree(httpClient.requests.get(2).body());
+            assertEquals("portrait", batchUpdateBody.at("/assets/0/orientation").asString());
+            JsonNode body = objectMapper.readTree(httpClient.requests.get(3).body());
+            String expectedFit = "0.0000,0.0000,1.0000,1.0000";
+            assertEquals(expectedFit, body.get("user_landscape_rect").asString());
+            assertEquals(expectedFit, body.get("user_landscape_16_10_rect").asString());
+            assertEquals(expectedFit, body.get("user_portrait_rect").asString());
+            assertEquals(expectedFit, body.get("user_portrait_4_5_rect").asString());
+        }
+    }
+
+    @Test
+    void presentationModesAreConfigurablePerOrientation() throws IOException {
+        AuraApiConfig config = configWithPresentation(PresentationMode.FIT, PresentationMode.CROP);
+
+        JsonNode landscapeBody = cropBodyFor(config, 1600, 900);
+        String expectedFit = "0.0000,0.0000,1.0000,1.0000";
+        assertEquals(expectedFit, landscapeBody.get("user_landscape_rect").asString());
+        assertEquals(expectedFit, landscapeBody.get("user_portrait_rect").asString());
+
+        JsonNode portraitBody = cropBodyFor(config, 900, 1600);
+        String expectedCrop = "0.0000,0.2891,1.0000,0.4219";
+        assertEquals(expectedCrop, portraitBody.get("user_landscape_rect").asString());
+        assertEquals(expectedCrop, portraitBody.get("user_portrait_rect").asString());
+        assertEquals(expectedCrop, portraitBody.get("user_landscape_16_10_rect").asString());
+        assertEquals(expectedCrop, portraitBody.get("user_portrait_4_5_rect").asString());
+    }
+
+    @Test
+    void presentationFailureUsesSameRetryableAndPermanentClassificationAsUpload() {
+        AuraApiConfig config = tokenConfig();
+        for (int status : List.of(429, 500, 503)) {
+            FakeAuraHttpClient httpClient = cropFailureClient(json(status, "{\"error\":\"crop failed token-secret\"}"));
+            FakeS3Uploader s3Uploader = new FakeS3Uploader();
+            AuraApiUploadAdapter adapter = new AuraApiUploadAdapter(config, httpClient, s3Uploader);
+
+            UploadOutcome outcome = adapter.upload(uploadRequest(1600, 900));
+
+            assertEquals(ItemStatus.FAILED, outcome.status(), "HTTP " + status);
+            assertNull(outcome.sinkAssetId());
+            assertTrue(outcome.retryable(), "HTTP " + status);
+            assertEquals(1, outcome.attempts());
+            assertTrue(outcome.error().contains("HTTP " + status), outcome.error());
+            assertFalse(outcome.error().contains("token-secret"), outcome.error());
+            assertEquals(4, httpClient.requests.size());
+            assertEquals(1, s3Uploader.requests.size());
+        }
+
+        for (int status : List.of(400, 401, 404)) {
+            FakeAuraHttpClient httpClient = cropFailureClient(json(status, "{\"error\":\"crop rejected\"}"));
+            AuraApiUploadAdapter adapter = new AuraApiUploadAdapter(config, httpClient, new FakeS3Uploader());
+
+            UploadOutcome outcome = adapter.upload(uploadRequest(1600, 900));
+
+            assertEquals(ItemStatus.FAILED, outcome.status(), "HTTP " + status);
+            assertNull(outcome.sinkAssetId());
+            assertFalse(outcome.retryable(), "HTTP " + status);
+            assertTrue(outcome.error().contains("HTTP " + status), outcome.error());
+            assertEquals(4, httpClient.requests.size());
+        }
+
+        FakeAuraHttpClient networkFailure = cropFailureClient(request -> {
+            throw new IllegalStateException("connection reset during crop");
+        });
+        UploadOutcome networkOutcome =
+                new AuraApiUploadAdapter(config, networkFailure, new FakeS3Uploader()).upload(uploadRequest(1600, 900));
+        assertEquals(ItemStatus.FAILED, networkOutcome.status());
+        assertTrue(networkOutcome.retryable());
+        assertTrue(networkOutcome.error().contains("connection reset"), networkOutcome.error());
+        assertEquals(4, networkFailure.requests.size());
+
+        FakeAuraHttpClient errorEnvelope =
+                cropFailureClient(json(200, "{\"error\":\"crop rejected by server\"}"));
+        UploadOutcome errorOutcome =
+                new AuraApiUploadAdapter(config, errorEnvelope, new FakeS3Uploader()).upload(uploadRequest(1600, 900));
+        assertEquals(ItemStatus.FAILED, errorOutcome.status());
+        assertFalse(errorOutcome.retryable());
+        assertTrue(errorOutcome.error().contains("crop rejected by server"), errorOutcome.error());
     }
 
     @Test
@@ -203,6 +351,9 @@ class AuraApiUploadAdapterTest {
                         "{\"successes\":[{\"local_identifier\":\""
                                 + LOCAL_IDENTIFIER
                                 + "\",\"id\":\"sink-123\"}]}");
+            }
+            if (path.endsWith("/assets/crop.json")) {
+                return json(200, "{\"asset\":{\"id\":\"sink-123\"}}");
             }
             throw new AssertionError("Unexpected request: " + request.uri());
         });
@@ -289,6 +440,9 @@ class AuraApiUploadAdapterTest {
                         "{\"successes\":[{\"local_identifier\":\""
                                 + LOCAL_IDENTIFIER
                                 + "\",\"id\":\"sink-123\"}]}");
+            }
+            if (path.endsWith("/assets/crop.json")) {
+                return json(200, "{\"asset\":{\"id\":\"sink-123\"}}");
             }
             throw new AssertionError("Unexpected request: " + request.uri());
         });
@@ -688,7 +842,68 @@ class AuraApiUploadAdapterTest {
         assertEquals(2, httpClient.requests.size());
     }
 
+    private FakeAuraHttpClient cropFailureClient(AuraHttpResponse cropResponse) {
+        return cropFailureClient(request -> cropResponse);
+    }
+
+    private FakeAuraHttpClient cropFailureClient(
+            Function<AuraHttpRequest, AuraHttpResponse> cropHandler) {
+        return new FakeAuraHttpClient(request -> switch (request.uri().getPath()) {
+            case "/v5/frames.json" -> json(200, "{\"frames\":[{\"id\":\"frame-1\"}]}");
+            case "/v5/frames/frame-1/select_asset.json" -> json(200, "{\"number_failed\":0}");
+            case "/v5/assets/batch_update.json" -> json(
+                    200,
+                    "{\"successes\":[{\"local_identifier\":\""
+                            + LOCAL_IDENTIFIER
+                            + "\",\"id\":\"sink-123\"}]}");
+            case "/v5/assets/crop.json" -> cropHandler.apply(request);
+            default -> throw new AssertionError("Unexpected request: " + request.method() + " " + request.uri());
+        });
+    }
+
+    private JsonNode cropBodyFor(AuraApiConfig config, int width, int height) throws IOException {
+        FakeAuraHttpClient httpClient = new FakeAuraHttpClient(request -> switch (request.uri().getPath()) {
+            case "/v5/frames.json" -> json(200, "{\"frames\":[{\"id\":\"frame-1\"}]}");
+            case "/v5/frames/frame-1/select_asset.json" -> json(200, "{\"number_failed\":0}");
+            case "/v5/assets/batch_update.json" -> json(
+                    200,
+                    "{\"successes\":[{\"local_identifier\":\""
+                            + LOCAL_IDENTIFIER
+                            + "\",\"id\":\"sink-123\"}]}");
+            case "/v5/assets/crop.json" -> json(200, "{\"asset\":{\"id\":\"sink-123\"}}");
+            default -> throw new AssertionError("Unexpected request: " + request.method() + " " + request.uri());
+        });
+        AuraApiUploadAdapter adapter = new AuraApiUploadAdapter(config, httpClient, new FakeS3Uploader());
+        UploadOutcome outcome = adapter.upload(uploadRequest(width, height));
+        assertEquals(ItemStatus.UPLOADED, outcome.status());
+        assertEquals(4, httpClient.requests.size());
+        return objectMapper.readTree(httpClient.requests.get(3).body());
+    }
+
+    private AuraApiConfig configWithPresentation(
+            PresentationMode landscape, PresentationMode portrait) {
+        return new AuraApiConfig(
+                "https://api.pushd.com/v5",
+                "frame-1",
+                Set.of("frame-1"),
+                "user-1",
+                "token-secret",
+                false,
+                null,
+                null,
+                tempDir.resolve("aura-token.json"),
+                "us-east-1",
+                "us-east-1:b92826c0-8274-43db-abff-136977c13598",
+                "images.senseapp.co",
+                landscape,
+                portrait);
+    }
+
     private UploadRequest uploadRequest() {
+        return uploadRequest(1600, 1200);
+    }
+
+    private UploadRequest uploadRequest(int width, int height) {
         ManifestItem item = new ManifestItem(
                 "asset-a",
                 "asset-a.jpg",
@@ -696,8 +911,8 @@ class AuraApiUploadAdapterTest {
                 "sha",
                 CAPTURED_AT,
                 CAPTURE_DATE,
-                1600,
-                1200);
+                width,
+                height);
         Manifest manifest = new Manifest(
                 Manifest.CURRENT_SCHEMA_VERSION,
                 "batch-1",
@@ -711,7 +926,7 @@ class AuraApiUploadAdapterTest {
                 manifest,
                 item,
                 LocalIdentifiers.forAsset("aura", "asset-a"),
-                new PreparedImage(IMAGE_BYTES, "image/jpeg", 1600, 1200));
+                new PreparedImage(IMAGE_BYTES, "image/jpeg", width, height));
     }
 
     private AuraApiConfig tokenConfig() {

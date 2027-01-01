@@ -50,6 +50,8 @@ class SidecarQuarkusWiringTest {
         assertEquals(3, config.upload().maxAttempts());
         assertEquals("2000,4000,8000", config.upload().retryBackoffMs());
         assertEquals(1.0, config.cleanup().minSuccessRatio());
+        assertEquals("crop", config.presentation().landscape());
+        assertEquals("fit", config.presentation().portrait());
         assertEquals("https://api.pushd.com/v5", config.aura().apiBaseUrl());
         assertEquals("us-east-1", config.aura().cognitoRegion());
         assertEquals(

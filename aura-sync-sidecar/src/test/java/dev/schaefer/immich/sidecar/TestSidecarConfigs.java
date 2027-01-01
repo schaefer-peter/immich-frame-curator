@@ -103,6 +103,66 @@ final class TestSidecarConfigs {
             }
 
             @Override
+            public SidecarConfig.Presentation presentation() {
+                return delegate.presentation();
+            }
+
+            @Override
+            public SidecarConfig.Aura aura() {
+                return delegate.aura();
+            }
+        };
+    }
+
+    static SidecarConfig withPresentation(
+            SidecarConfig delegate, String landscape, String portrait) {
+        return new SidecarConfig() {
+            @Override
+            public Path stagingDir() {
+                return delegate.stagingDir();
+            }
+
+            @Override
+            public Path stateDir() {
+                return delegate.stateDir();
+            }
+
+            @Override
+            public Path exportDir() {
+                return delegate.exportDir();
+            }
+
+            @Override
+            public Optional<String> adapter() {
+                return delegate.adapter();
+            }
+
+            @Override
+            public SidecarConfig.Upload upload() {
+                return delegate.upload();
+            }
+
+            @Override
+            public SidecarConfig.Cleanup cleanup() {
+                return delegate.cleanup();
+            }
+
+            @Override
+            public SidecarConfig.Presentation presentation() {
+                return new SidecarConfig.Presentation() {
+                    @Override
+                    public String landscape() {
+                        return landscape;
+                    }
+
+                    @Override
+                    public String portrait() {
+                        return portrait;
+                    }
+                };
+            }
+
+            @Override
             public SidecarConfig.Aura aura() {
                 return delegate.aura();
             }
@@ -157,6 +217,21 @@ final class TestSidecarConfigs {
         @Override
         public SidecarConfig.Cleanup cleanup() {
             return () -> 1.0;
+        }
+
+        @Override
+        public SidecarConfig.Presentation presentation() {
+            return new SidecarConfig.Presentation() {
+                @Override
+                public String landscape() {
+                    return "crop";
+                }
+
+                @Override
+                public String portrait() {
+                    return "fit";
+                }
+            };
         }
 
         @Override

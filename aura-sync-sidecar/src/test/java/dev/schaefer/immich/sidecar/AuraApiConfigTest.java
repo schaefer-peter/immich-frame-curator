@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraApiConfig;
+import dev.schaefer.immich.sidecar.domain.PresentationMode;
 import dev.schaefer.immich.sidecar.config.SidecarConfig;
 import java.nio.file.Path;
 import java.util.Set;
@@ -67,6 +68,55 @@ class AuraApiConfigTest {
         assertEquals("operator@example.test", resolved.email());
         assertEquals("pw-secret", resolved.password());
         assertFalse(resolved.toString().contains("pw-secret"));
+    }
+
+    @Test
+    void fromConfigDefaultsPresentationToLandscapeCropAndPortraitFit() {
+        SidecarConfig config = TestSidecarConfigs.validAura(
+                tempDir.resolve("state"), tempDir.resolve("export"), "frame-1", "frame-1");
+
+        AuraApiConfig resolved = AuraApiConfig.from(config);
+
+        assertEquals(PresentationMode.CROP, resolved.landscapePresentation());
+        assertEquals(PresentationMode.FIT, resolved.portraitPresentation());
+    }
+
+    @Test
+    void fromConfigHonorsConfigurablePresentationModesPerOrientation() {
+        SidecarConfig base = TestSidecarConfigs.validAura(
+                tempDir.resolve("state"), tempDir.resolve("export"), "frame-1", "frame-1");
+        SidecarConfig config = TestSidecarConfigs.withPresentation(base, " FIT ", "crop");
+
+        AuraApiConfig resolved = AuraApiConfig.from(config);
+
+        assertEquals(PresentationMode.FIT, resolved.landscapePresentation());
+        assertEquals(PresentationMode.CROP, resolved.portraitPresentation());
+    }
+
+    @Test
+    void fromConfigRejectsInvalidPresentationModesClearly() {
+        SidecarConfig base = TestSidecarConfigs.validAura(
+                tempDir.resolve("state"), tempDir.resolve("export"), "frame-1", "frame-1");
+
+        IllegalArgumentException landscapeFailure = assertThrows(
+                IllegalArgumentException.class,
+                () -> AuraApiConfig.from(TestSidecarConfigs.withPresentation(base, "stretch", "fit")));
+        assertTrue(landscapeFailure.getMessage().contains("sidecar.presentation.landscape"),
+                landscapeFailure.getMessage());
+        assertTrue(landscapeFailure.getMessage().contains("SIDECAR_PRESENTATION_LANDSCAPE"),
+                landscapeFailure.getMessage());
+        assertTrue(landscapeFailure.getMessage().contains("crop"), landscapeFailure.getMessage());
+        assertTrue(landscapeFailure.getMessage().contains("fit"), landscapeFailure.getMessage());
+        assertTrue(landscapeFailure.getMessage().contains("stretch"), landscapeFailure.getMessage());
+
+        IllegalArgumentException portraitFailure = assertThrows(
+                IllegalArgumentException.class,
+                () -> AuraApiConfig.from(TestSidecarConfigs.withPresentation(base, "crop", "bogus")));
+        assertTrue(portraitFailure.getMessage().contains("sidecar.presentation.portrait"),
+                portraitFailure.getMessage());
+        assertTrue(portraitFailure.getMessage().contains("SIDECAR_PRESENTATION_PORTRAIT"),
+                portraitFailure.getMessage());
+        assertTrue(portraitFailure.getMessage().contains("bogus"), portraitFailure.getMessage());
     }
 
     @Test

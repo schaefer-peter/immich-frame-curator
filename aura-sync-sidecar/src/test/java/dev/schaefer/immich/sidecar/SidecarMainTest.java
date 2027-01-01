@@ -644,6 +644,21 @@ class SidecarMainTest {
         }
 
         @Override
+        public SidecarConfig.Presentation presentation() {
+            return new SidecarConfig.Presentation() {
+                @Override
+                public String landscape() {
+                    return "crop";
+                }
+
+                @Override
+                public String portrait() {
+                    return "fit";
+                }
+            };
+        }
+
+        @Override
         public SidecarConfig.Aura aura() {
             return new SidecarConfig.Aura() {
                 @Override
