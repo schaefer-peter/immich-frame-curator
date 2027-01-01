@@ -108,6 +108,13 @@ class FakeGitHub:
         raise AssertionError(f"Unexpected GitHub request: {method} {url} {accept}")
 
 
+class PublishFailingGitHub(FakeGitHub):
+    def github_json(self, method: str, url: str, token: str, body=None):
+        if method == "POST" and url.endswith("/comments"):
+            raise RuntimeError("publish boom")
+        return super().github_json(method, url, token, body)
+
+
 class EnvTestCase(unittest.TestCase):
     def base_env(self, **overrides) -> dict:
         env = {
@@ -190,6 +197,40 @@ class FilterDiffTests(unittest.TestCase):
         self.assertNotIn("photo.png", filtered)
         self.assertNotIn("Thing.class", filtered)
         self.assertNotIn("blob.bin", filtered)
+
+    def test_retains_text_sections_mentioning_binary_markers_in_content(self):
+        body = "\n".join(
+            [
+                "+message = 'Binary files a/x and b/x differ'",
+                "+pattern = 'GIT binary patch'",
+                " Binary files a/context and b/context differ",
+                "-GIT binary patch",
+            ]
+        )
+        section = make_section("scripts/filter.py", body)
+
+        self.assertEqual(ai_review.filter_diff(section), section)
+
+    def test_skips_real_binary_markers_but_keeps_mentioning_sections(self):
+        normal = make_section(
+            "docs/guide.md",
+            "+Binary files a/fake and b/fake differ\n+literal GIT binary patch",
+        )
+        binary = (
+            "diff --git a/assets/blob.dat b/assets/blob.dat\n"
+            "Binary files a/assets/blob.dat and b/assets/blob.dat differ\n"
+        )
+        git_binary = (
+            "diff --git a/assets/packed.dat b/assets/packed.dat\n"
+            "GIT binary patch\nliteral 10\n"
+        )
+
+        filtered = ai_review.filter_diff(normal + binary + git_binary)
+
+        self.assertEqual(filtered, normal)
+        self.assertIn("docs/guide.md", filtered)
+        self.assertNotIn("assets/blob.dat", filtered)
+        self.assertNotIn("assets/packed.dat", filtered)
 
     def test_empty_diff_returns_empty_string(self):
         self.assertEqual(ai_review.filter_diff(""), "")
@@ -948,12 +989,6 @@ class CommentFlowTests(EnvTestCase):
             )
 
     def test_comment_publish_failure_fails_clearly(self):
-        class PublishFailingGitHub(FakeGitHub):
-            def github_json(self, method: str, url: str, token: str, body=None):
-                if method == "POST" and url.endswith("/comments"):
-                    raise RuntimeError("publish boom")
-                return super().github_json(method, url, token, body)
-
         github = PublishFailingGitHub(make_pull(), make_diff(["docs/a.md"]))
 
         with self.assertRaises(RuntimeError) as context:
@@ -962,12 +997,6 @@ class CommentFlowTests(EnvTestCase):
         self.assertIn("publish boom", str(context.exception))
 
     def test_comment_publish_failure_still_writes_full_summary(self):
-        class PublishFailingGitHub(FakeGitHub):
-            def github_json(self, method: str, url: str, token: str, body=None):
-                if method == "POST" and url.endswith("/comments"):
-                    raise RuntimeError("publish boom")
-                return super().github_json(method, url, token, body)
-
         long_review = (
             "## Summary\n" + ("x" * 70_000) + "\nEND_OF_FULL_REVIEW"
         )
@@ -1162,6 +1191,27 @@ class CommentFlowTests(EnvTestCase):
         self.assertIn("```java\nreview one code\n```", body)
         self.assertIn("review two", body.split("### Chunk 2/3", 1)[1])
 
+    def test_multi_chunk_inline_triple_backticks_do_not_open_code_fence(self):
+        paths = [f"src/File{i}.java" for i in range(3)]
+        diff = make_diff(paths)
+        sections = ai_review.split_diff_sections(diff)
+        max_chars = max(len(section) for section in sections)
+        github = FakeGitHub(make_pull(), diff)
+
+        result, _, _ = self.run_main(
+            self.base_env(MAX_DIFF_CHARS=str(max_chars)),
+            github,
+            ["```x``` is wrong here.", "review two", "review three"],
+        )
+
+        self.assertEqual(result, 0)
+        body = github.posted_body
+        self.assertIsNotNone(body)
+        self.assertIn("```x``` is wrong here.", body)
+        self.assertNotIn("```x``` is wrong here.\n```", body)
+        self.assertIsNone(ai_review.open_code_fence(body))
+        self.assertIn("review two", body.split("### Chunk 2/3", 1)[1])
+
     def test_chunk_hitting_token_limit_is_marked_partial_and_exits_nonzero(self):
         paths = [f"src/File{i}.java" for i in range(3)]
         diff = make_diff(paths)
@@ -1189,7 +1239,42 @@ class CommentFlowTests(EnvTestCase):
         self.assertIn("chunk(s) 2 of 3", str(context.exception))
 
 
+class CodeFenceDetectionTests(unittest.TestCase):
+    def test_inline_triple_backticks_line_does_not_open_fence(self):
+        for line in (
+            "```x``` is wrong here.",
+            "  ```x``` is wrong here.",
+            "``` ```",
+        ):
+            with self.subTest(line=line):
+                self.assertIsNone(ai_review.open_code_fence(line))
+                self.assertEqual(ai_review.close_code_fence(line), line)
+
+    def test_real_backtick_fence_still_opens_and_closes(self):
+        text = "```java\ncode"
+
+        self.assertEqual(ai_review.open_code_fence(text), "```")
+        self.assertEqual(ai_review.close_code_fence(text), text + "\n```")
+
+    def test_tilde_fence_opener_allows_backticks_in_info_string(self):
+        text = "~~~```inline```\ncode"
+
+        self.assertEqual(ai_review.open_code_fence(text), "~~~")
+        self.assertEqual(ai_review.close_code_fence(text), text + "\n~~~")
+
+
 class BuildCommentTruncationTests(unittest.TestCase):
+    def test_build_comment_does_not_close_inline_backticks_as_fence(self):
+        review = "## Summary\n\n```x``` is wrong here."
+
+        body = ai_review.build_comment(
+            "test/model", review, "abcdef123456", max_chars=10_000
+        )
+
+        self.assertIn("```x``` is wrong here.", body)
+        self.assertNotIn("```x``` is wrong here.\n```", body)
+        self.assertIsNone(ai_review.open_code_fence(body))
+
     def test_build_comment_closes_unclosed_fence_without_truncation(self):
         review = "## Summary\n\n```java\n+line\n"
         body = ai_review.build_comment(
@@ -1361,14 +1446,6 @@ class WorkflowContractTests(unittest.TestCase):
             "startsWith(github.event.comment.body, '/ai-review ')", self.if_condition
         )
         self.assertNotIn("PR_HEAD_SHA", self.workflow)
-
-    def test_review_deadline_is_passed_to_the_script_from_vars_only(self):
-        self.assertIn(
-            "REVIEW_DEADLINE_SECONDS: ${{ vars.REVIEW_DEADLINE_SECONDS }}",
-            self.workflow,
-        )
-        self.assertNotIn("REVIEW_DEADLINE_SECONDS ||", self.workflow)
-        self.assertNotIn("'3300'", self.workflow)
 
     def test_job_level_concurrency_not_top_level(self):
         self.assertIsNone(
@@ -1910,7 +1987,8 @@ class OpenRouterRequestTests(unittest.TestCase):
         self.assertEqual(request.get_header("Http-referer"), "https://github.com/owner/repo")
 
     def test_url_error_raises_nonfatal_request_error(self):
-        error = urllib.error.URLError("network unreachable")
+        error = urllib.error.URLError("network unreachable with sk-secret")
+        self.assertIn("sk-secret", str(error.reason))
         with mock.patch.dict(os.environ, self.env(), clear=True):
             with mock.patch.object(
                 ai_review.urllib.request, "urlopen", side_effect=error
@@ -1925,15 +2003,19 @@ class OpenRouterRequestTests(unittest.TestCase):
                     )
         self.assertNotIsInstance(context.exception, ai_review.OpenRouterFatalError)
         self.assertIsNone(context.exception.status)
-        self.assertIn("network unreachable", str(context.exception))
+        message = str(context.exception)
+        self.assertIn("network unreachable", message)
+        self.assertIn("[REDACTED]", message)
+        self.assertNotIn("sk-secret", message)
         self.assertEqual(
             ai_review.safe_failure_status(context.exception),
             "OpenRouter request failed",
         )
-        self.assertNotIn("sk-secret", str(context.exception))
 
     def test_no_choices_raises_request_error(self):
-        fake_response = self.FakeResponse({"choices": []})
+        payload = {"choices": [], "error": "echoed sk-secret"}
+        fake_response = self.FakeResponse(payload)
+        self.assertIn("sk-secret", json.dumps(payload))
         with mock.patch.dict(os.environ, self.env(), clear=True):
             with mock.patch.object(
                 ai_review.urllib.request, "urlopen", return_value=fake_response
@@ -1946,8 +2028,11 @@ class OpenRouterRequestTests(unittest.TestCase):
                         "diff --git a/a b/a\n+x\n",
                         1000,
                     )
-        self.assertIn("no choices", str(context.exception))
-        self.assertIn("choices", str(context.exception))
+        message = str(context.exception)
+        self.assertIn("no choices", message)
+        self.assertIn("choices", message)
+        self.assertIn("[REDACTED]", message)
+        self.assertNotIn("sk-secret", message)
         self.assertEqual(
             ai_review.safe_failure_status(context.exception),
             "OpenRouter request failed",

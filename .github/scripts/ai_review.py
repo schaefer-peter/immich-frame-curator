@@ -99,6 +99,9 @@ SKIPPED_FILE_PATTERNS = (
 )
 
 DIFF_SECTION_RE = re.compile(r"(?m)^(?=diff --git )")
+BINARY_DIFF_MARKER_RE = re.compile(
+    r"(?m)^(?:Binary files .* differ|GIT binary patch)\r?$"
+)
 GIT_QUOTED_PATH_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
 CONTINUATION_MARKER = (
     "# ai-review continuation; hunk line numbers refer to the original file\n"
@@ -406,7 +409,7 @@ def filter_diff(diff: str) -> str:
         path = _section_file_path(section)
         if path and any(pattern.search(path) for pattern in SKIPPED_FILE_PATTERNS):
             continue
-        if "Binary files " in section or "GIT binary patch" in section:
+        if BINARY_DIFF_MARKER_RE.search(section):
             continue
         kept.append(section)
     return "".join(kept)
@@ -622,7 +625,7 @@ def review_with_openrouter(
     return content
 
 
-FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
 def open_code_fence(text: str) -> str | None:
@@ -632,7 +635,12 @@ def open_code_fence(text: str) -> str | None:
         if active is None:
             match = FENCE_OPEN_RE.match(line)
             if match:
-                active = match.group(1)
+                fence, info = match.groups()
+                # CommonMark forbids backticks in a backtick fence info string,
+                # so a line like "```x``` is text" is not a fence opener.
+                if fence[0] == "`" and "`" in info:
+                    continue
+                active = fence
             continue
         char = active[0]
         if re.match(
@@ -800,30 +808,30 @@ def find_existing_review_comment(
         page += 1
 
 
-def ordered_failure_details(
-    failures: dict[int, str], failure_details: dict[int, str]
-) -> list[tuple[int, str]]:
+def failed_chunk_indices(outcomes: list[ChunkOutcome]) -> list[int]:
     return [
-        (index, failure_details.get(index, failures[index]))
-        for index in sorted(failures)
+        index
+        for index, outcome in enumerate(outcomes, start=1)
+        if outcome.review is None
     ]
 
 
-def format_chunk_indices(failures: dict[int, str]) -> str:
-    return ", ".join(str(index) for index in sorted(failures))
+def format_chunk_indices(indices: list[int]) -> str:
+    return ", ".join(str(index) for index in indices)
 
 
 def format_failure_details(
-    failures: dict[int, str],
-    failure_details: dict[int, str],
+    outcomes: list[ChunkOutcome],
     total_chunks: int,
     *,
     separator: str,
     prefix: str,
 ) -> str:
     return separator.join(
-        f"{prefix}{index}/{total_chunks}: {detail}"
-        for index, detail in ordered_failure_details(failures, failure_details)
+        f"{prefix}{index}/{total_chunks}: "
+        f"{outcome.detail or outcome.safe_status or 'unknown error'}"
+        for index, outcome in enumerate(outcomes, start=1)
+        if outcome.review is None
     )
 
 
@@ -950,7 +958,7 @@ def build_coverage_notice(
     total_chars: int,
     reviewed_chars: int,
     partial: bool,
-    failures: dict[int, str],
+    failed_chunks: list[int],
     successful_chunks: int,
     max_diff_chars: int,
     max_review_chunks: int,
@@ -969,8 +977,8 @@ def build_coverage_notice(
             f"characters; {omitted_chunks} chunk(s) ({omitted_chars} characters) "
             "were not reviewed."
         )
-    if failures:
-        failed_indices = format_chunk_indices(failures)
+    if failed_chunks:
+        failed_indices = format_chunk_indices(failed_chunks)
         notice_parts.append(
             f"> ⚠️ **Partial review:** review failed for chunk(s) {failed_indices} "
             f"of {total_chunks}; completed {successful_chunks} of "
@@ -1050,22 +1058,11 @@ def main() -> int:
         review_deadline,
         deadline_seconds,
     )
-    failures = {
-        index: outcome.safe_status or "unknown error"
-        for index, outcome in enumerate(outcomes, start=1)
-        if outcome.review is None
-    }
-    failure_details = {
-        index: outcome.detail or failures[index]
-        for index, outcome in enumerate(outcomes, start=1)
-        if outcome.review is None
-    }
-
+    failed_chunks = failed_chunk_indices(outcomes)
     successful_chunks = sum(1 for outcome in outcomes if outcome.review is not None)
     if successful_chunks == 0:
         details = format_failure_details(
-            failures,
-            failure_details,
+            outcomes,
             total_chunks,
             separator="; ",
             prefix="chunk ",
@@ -1086,7 +1083,7 @@ def main() -> int:
         total_chars=total_chars,
         reviewed_chars=reviewed_chars,
         partial=partial,
-        failures=failures,
+        failed_chunks=failed_chunks,
         successful_chunks=successful_chunks,
         max_diff_chars=max_diff_chars,
         max_review_chunks=max_review_chunks,
@@ -1104,10 +1101,9 @@ def main() -> int:
     )
 
     summary_text = full_comment_body
-    if failure_details:
+    if failed_chunks:
         diagnostics = format_failure_details(
-            failures,
-            failure_details,
+            outcomes,
             total_chunks,
             separator="\n",
             prefix="- Chunk ",
@@ -1130,8 +1126,8 @@ def main() -> int:
         created = github_json("POST", comments_url, token, {"body": comment_body})
         print(f"Created review comment {created['id']}")
 
-    if failures:
-        failed_indices = format_chunk_indices(failures)
+    if failed_chunks:
+        failed_indices = format_chunk_indices(failed_chunks)
         raise RuntimeError(
             f"Partial review published, but review failed for chunk(s) "
             f"{failed_indices} of {total_chunks}. See workflow logs and job "
