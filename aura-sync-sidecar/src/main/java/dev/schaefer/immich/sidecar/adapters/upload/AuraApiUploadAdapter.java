@@ -13,6 +13,7 @@ import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3UploadResult;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3Uploader;
 import dev.schaefer.immich.sidecar.adapters.fs.AtomicFiles;
 import dev.schaefer.immich.sidecar.domain.PreparedImage;
+import dev.schaefer.immich.sidecar.domain.PresentationMode;
 import dev.schaefer.immich.sidecar.ports.CleanupOutcome;
 import dev.schaefer.immich.sidecar.ports.CleanupRequest;
 import dev.schaefer.immich.sidecar.ports.UploadOutcome;
@@ -53,6 +54,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     private static final String DEFAULT_USER_AGENT = "AuraFrames/1.0 com.pushd.client";
     private static final String DATA_UTI_JPEG = "public.jpeg";
+    private static final double ASPEN_FRAME_ASPECT_RATIO = 4.0 / 3.0;
     private static final DateTimeFormatter TAKEN_AT_FORMAT = DateTimeFormatter
             .ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'", Locale.ROOT)
             .withZone(ZoneOffset.UTC);
@@ -94,6 +96,11 @@ public final class AuraApiUploadAdapter implements UploadPort {
             selectAsset(session, request.localIdentifier());
             String key = uploadToS3(image);
             UploadOutcome outcome = batchUpdate(session, request, image, capturedAt, key);
+            if (outcome.status() != ItemStatus.FAILED
+                    && outcome.sinkAssetId() != null
+                    && !outcome.sinkAssetId().isBlank()) {
+                applyPresentation(session, outcome.sinkAssetId(), request.localIdentifier(), image);
+            }
             return outcome;
         } catch (RuntimeException failure) {
             String message = sanitize(errorMessage(failure));
@@ -327,7 +334,7 @@ public final class AuraApiUploadAdapter implements UploadPort {
         asset.put("location", null);
         asset.put("md5_hash", md5Base64(image.bytes()));
         asset.put("modified_at", takenAt);
-        asset.put("orientation", image.width() >= image.height() ? "landscape" : "portrait");
+        asset.put("orientation", isLandscape(image) ? "landscape" : "portrait");
         asset.put("selected", true);
         asset.put("taken_at", takenAt);
         asset.put("upload_priority", 0);
@@ -340,9 +347,77 @@ public final class AuraApiUploadAdapter implements UploadPort {
             throw new AuraApiException(
                     "Aura batch_update reported failures: number_failed=" + numberFailed.asInt());
         }
-        UploadOutcome outcome = parseBatchUpdateOutcome(root, request.localIdentifier());
-        // Presentation crop/fit is added by ticket #31 as a separate step after upload.
-        return outcome;
+        return parseBatchUpdateOutcome(root, request.localIdentifier());
+    }
+
+    private void applyPresentation(
+            Session session,
+            String sinkAssetId,
+            String localIdentifier,
+            PreparedImage image) {
+        PresentationMode mode = isLandscape(image)
+                ? config.landscapePresentation()
+                : config.portraitPresentation();
+        String rect = mode == PresentationMode.CROP
+                ? centeredCropRect(image.width(), image.height(), ASPEN_FRAME_ASPECT_RATIO)
+                : fullImageRect();
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("id", sinkAssetId);
+        body.put("local_identifier", localIdentifier);
+        body.put("user_id", session.userId());
+        body.put("rotation_cw", 0);
+        body.put("user_landscape_16_10_rect", rect);
+        body.put("user_landscape_rect", rect);
+        body.put("user_portrait_4_5_rect", rect);
+        body.put("user_portrait_rect", rect);
+        String path = "/assets/crop.json";
+        AuraHttpResponse response = send(session, "POST", path, toJson(body));
+        requireJsonSuccess(response, "Aura crop");
+    }
+
+    /**
+     * Rects are normalized "x,y,width,height" strings derived from the prepared image and the
+     * Aspen 4:3 panel aspect ratio; the exact wire encoding is an assumption until the manual
+     * Aura spike confirms it.
+     */
+    private static String centeredCropRect(int width, int height, double targetAspect) {
+        if (width <= 0 || height <= 0) {
+            return fullImageRect();
+        }
+        double imageAspect = (double) width / height;
+        double cropX;
+        double cropY;
+        double cropWidth;
+        double cropHeight;
+        if (imageAspect > targetAspect) {
+            cropWidth = height * targetAspect;
+            cropHeight = height;
+            cropX = (width - cropWidth) / 2.0;
+            cropY = 0.0;
+        } else {
+            cropWidth = width;
+            cropHeight = width / targetAspect;
+            cropX = 0.0;
+            cropY = (height - cropHeight) / 2.0;
+        }
+        return normalizeRect(cropX, cropY, cropWidth, cropHeight, width, height);
+    }
+
+    private static String fullImageRect() {
+        return normalizedRect(0.0, 0.0, 1.0, 1.0);
+    }
+
+    private static String normalizeRect(
+            double x, double y, double width, double height, int imageWidth, int imageHeight) {
+        return normalizedRect(
+                x / imageWidth,
+                y / imageHeight,
+                width / imageWidth,
+                height / imageHeight);
+    }
+
+    private static String normalizedRect(double x, double y, double width, double height) {
+        return String.format(Locale.ROOT, "%.4f,%.4f,%.4f,%.4f", x, y, width, height);
     }
 
     private UploadOutcome parseBatchUpdateOutcome(JsonNode root, String localIdentifier) {
@@ -560,6 +635,14 @@ public final class AuraApiUploadAdapter implements UploadPort {
         } catch (NoSuchAlgorithmException failure) {
             throw new IllegalStateException("MD5 is unavailable", failure);
         }
+    }
+
+    /**
+     * Width strictly greater than height is landscape; square or taller prepared images are
+     * treated as portrait (they should not be cropped to a narrow strip by default).
+     */
+    private static boolean isLandscape(PreparedImage image) {
+        return image.width() > image.height();
     }
 
     private static String extensionFor(String contentType) {

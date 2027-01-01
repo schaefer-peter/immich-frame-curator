@@ -91,6 +91,23 @@ class UploadPortFactoryTest {
     }
 
     @Test
+    void auraApiWithInvalidPresentationConfigurationFailsClearlyWithoutFallback() {
+        SidecarConfig base = TestSidecarConfigs.validAura(
+                tempDir.resolve("state"), tempDir.resolve("export"), "frame-1", "frame-1");
+        SidecarConfig config = TestSidecarConfigs.withPresentation(base, "stretch", "fit");
+
+        IllegalArgumentException failure = assertThrows(
+                IllegalArgumentException.class,
+                () -> new UploadPortFactory(config).create(Optional.of("aura-api")));
+
+        assertTrue(failure.getMessage().contains("sidecar.presentation.landscape"),
+                failure.getMessage());
+        assertTrue(failure.getMessage().contains("crop"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("fit"), failure.getMessage());
+        assertTrue(failure.getMessage().contains("no fallback"), failure.getMessage());
+    }
+
+    @Test
     void unknownAdapterIsRejected() {
         IllegalArgumentException failure = assertThrows(
                 IllegalArgumentException.class, () -> factory.create(Optional.of("bogus")));

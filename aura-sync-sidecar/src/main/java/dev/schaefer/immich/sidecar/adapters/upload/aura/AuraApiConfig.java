@@ -1,6 +1,7 @@
 package dev.schaefer.immich.sidecar.adapters.upload.aura;
 
 import dev.schaefer.immich.sidecar.config.SidecarConfig;
+import dev.schaefer.immich.sidecar.domain.PresentationMode;
 import java.net.URI;
 import java.nio.file.Path;
 import java.util.Optional;
@@ -26,6 +27,8 @@ public final class AuraApiConfig {
     private final String cognitoRegion;
     private final String cognitoIdentityPoolId;
     private final String s3Bucket;
+    private final PresentationMode landscapePresentation;
+    private final PresentationMode portraitPresentation;
 
     public AuraApiConfig(
             String apiBaseUrl,
@@ -40,6 +43,38 @@ public final class AuraApiConfig {
             String cognitoRegion,
             String cognitoIdentityPoolId,
             String s3Bucket) {
+        this(
+                apiBaseUrl,
+                frameId,
+                allowedFrameIds,
+                userId,
+                authToken,
+                loginEnabled,
+                email,
+                password,
+                tokenCacheFile,
+                cognitoRegion,
+                cognitoIdentityPoolId,
+                s3Bucket,
+                PresentationMode.CROP,
+                PresentationMode.FIT);
+    }
+
+    public AuraApiConfig(
+            String apiBaseUrl,
+            String frameId,
+            Set<String> allowedFrameIds,
+            String userId,
+            String authToken,
+            boolean loginEnabled,
+            String email,
+            String password,
+            Path tokenCacheFile,
+            String cognitoRegion,
+            String cognitoIdentityPoolId,
+            String s3Bucket,
+            PresentationMode landscapePresentation,
+            PresentationMode portraitPresentation) {
         this.apiBaseUrl = trimTrailingSlash(requireText(apiBaseUrl, "Aura API base URL"));
         try {
             URI.create(this.apiBaseUrl);
@@ -83,12 +118,26 @@ public final class AuraApiConfig {
         this.cognitoRegion = requireText(cognitoRegion, "Aura Cognito region");
         this.cognitoIdentityPoolId = requireText(cognitoIdentityPoolId, "Aura Cognito identity pool ID");
         this.s3Bucket = requireText(s3Bucket, "Aura S3 bucket");
+        this.landscapePresentation =
+                Objects.requireNonNull(landscapePresentation, "landscapePresentation");
+        this.portraitPresentation =
+                Objects.requireNonNull(portraitPresentation, "portraitPresentation");
     }
 
     public static AuraApiConfig from(SidecarConfig sidecarConfig) {
         Objects.requireNonNull(sidecarConfig, "sidecarConfig");
         SidecarConfig.Aura aura = Objects.requireNonNull(sidecarConfig.aura(), "sidecarConfig.aura");
         SidecarConfig.Aura.Login login = Objects.requireNonNull(aura.login(), "sidecarConfig.aura.login");
+        SidecarConfig.Presentation presentation =
+                Objects.requireNonNull(sidecarConfig.presentation(), "sidecarConfig.presentation");
+        PresentationMode landscapePresentation = PresentationMode.parse(
+                presentation.landscape(),
+                "sidecar.presentation.landscape",
+                "SIDECAR_PRESENTATION_LANDSCAPE");
+        PresentationMode portraitPresentation = PresentationMode.parse(
+                presentation.portrait(),
+                "sidecar.presentation.portrait",
+                "SIDECAR_PRESENTATION_PORTRAIT");
         String cacheOverride = optionalText(aura.tokenCacheFile());
         Path tokenCacheFile = cacheOverride == null
                 ? Objects.requireNonNull(sidecarConfig.stateDir(), "stateDir")
@@ -108,7 +157,9 @@ public final class AuraApiConfig {
                 tokenCacheFile,
                 aura.cognitoRegion(),
                 aura.cognitoIdentityPoolId(),
-                aura.s3Bucket());
+                aura.s3Bucket(),
+                landscapePresentation,
+                portraitPresentation);
     }
 
     public String apiBaseUrl() {
@@ -157,6 +208,14 @@ public final class AuraApiConfig {
 
     public String s3Bucket() {
         return s3Bucket;
+    }
+
+    public PresentationMode landscapePresentation() {
+        return landscapePresentation;
+    }
+
+    public PresentationMode portraitPresentation() {
+        return portraitPresentation;
     }
 
     private static Set<String> parseAllowlist(String raw) {

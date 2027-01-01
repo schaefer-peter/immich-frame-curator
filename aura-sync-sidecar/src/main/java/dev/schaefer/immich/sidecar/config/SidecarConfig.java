@@ -23,6 +23,8 @@ public interface SidecarConfig {
 
     Cleanup cleanup();
 
+    Presentation presentation();
+
     Aura aura();
 
     interface Upload {
@@ -41,6 +43,15 @@ public interface SidecarConfig {
 
         @WithDefault("1.0")
         double minSuccessRatio();
+    }
+
+    interface Presentation {
+
+        @WithDefault("crop")
+        String landscape();
+
+        @WithDefault("fit")
+        String portrait();
     }
 
     interface Aura {
