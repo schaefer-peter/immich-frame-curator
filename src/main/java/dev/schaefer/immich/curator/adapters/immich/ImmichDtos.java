@@ -36,10 +36,10 @@ public final class ImmichDtos {
             String originalFileName,
             String fileCreatedAt,
             String localDateTime,
-            Boolean isFavorite,
+            boolean isFavorite,
             Boolean isArchived,
             Boolean isTrashed,
-            Integer width,
-            Integer height) {
+            int width,
+            int height) {
     }
 }

@@ -234,5 +234,15 @@ class CuratorMainTest {
         public Optional<Integer> minHeight() {
             return Optional.empty();
         }
+
+        @Override
+        public int preferredWidth() {
+            return 1600;
+        }
+
+        @Override
+        public int preferredHeight() {
+            return 1200;
+        }
     }
 }

@@ -188,6 +188,24 @@ class SeasonalWindowFilterTest {
         assertTrue(custom.matches(jpeg, TARGET_DATE));
     }
 
+    @Test
+    void appliesMinimumResolutionPortraitAwareAndAllowsUnknownDimensions() {
+        SeasonalWindowFilter filter = new SeasonalWindowFilter(14, false, true, 800, 600);
+        ImmichAsset landscape = new ImmichAsset(
+                "landscape", "IMAGE", "landscape.jpg", SEASON_INSTANT, false, false, false, 1600, 1200);
+        ImmichAsset portrait = new ImmichAsset(
+                "portrait", "IMAGE", "portrait.jpg", SEASON_INSTANT, false, false, false, 1200, 1600);
+        ImmichAsset tooSmall = new ImmichAsset(
+                "small", "IMAGE", "small.jpg", SEASON_INSTANT, false, false, false, 640, 480);
+        ImmichAsset unknown = new ImmichAsset(
+                "unknown", "IMAGE", "unknown.jpg", SEASON_INSTANT, false, false, false, 0, 0);
+
+        assertTrue(filter.matches(landscape, TARGET_DATE));
+        assertTrue(filter.matches(portrait, TARGET_DATE));
+        assertFalse(filter.matches(tooSmall, TARGET_DATE));
+        assertTrue(filter.matches(unknown, TARGET_DATE));
+    }
+
     private static ImmichAsset assetWithFileName(String id, String fileName) {
         return new ImmichAsset(
                 id, "IMAGE", fileName, SEASON_INSTANT, false, false, false, 4000, 3000);
