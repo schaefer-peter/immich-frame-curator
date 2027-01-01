@@ -38,17 +38,28 @@ public class SidecarService {
     private final SidecarStateStore stateStore;
     private final BatchResultStore resultStore;
     private final Clock clock;
+    private final ImagePreparer imagePreparer;
+
+    public SidecarService(
+            ManifestReader manifestReader,
+            SidecarStateStore stateStore,
+            BatchResultStore resultStore,
+            Clock clock) {
+        this(manifestReader, stateStore, resultStore, clock, new ImagePreparer());
+    }
 
     @Inject
     public SidecarService(
             ManifestReader manifestReader,
             SidecarStateStore stateStore,
             BatchResultStore resultStore,
-            Clock clock) {
+            Clock clock,
+            ImagePreparer imagePreparer) {
         this.manifestReader = Objects.requireNonNull(manifestReader, "manifestReader");
         this.stateStore = Objects.requireNonNull(stateStore, "stateStore");
         this.resultStore = Objects.requireNonNull(resultStore, "resultStore");
         this.clock = Objects.requireNonNull(clock, "clock");
+        this.imagePreparer = Objects.requireNonNull(imagePreparer, "imagePreparer");
     }
 
     public SidecarRunResult run(Path stagingDir, UploadPort uploadPort) {
@@ -80,16 +91,21 @@ public class SidecarService {
                         null));
                 continue;
             }
-            PreparedImage image = readStagedImage(stagingDir, item);
             Instant itemStarted = clock.instant();
             UploadOutcome outcome;
             try {
-                outcome = uploadPort.upload(new UploadRequest(manifest, item, localIdentifier, image));
-                if (outcome == null) {
-                    throw new IllegalStateException("Upload adapter returned a null outcome");
+                PreparedImage image = prepareStagedImage(stagingDir, item);
+                try {
+                    outcome = uploadPort.upload(new UploadRequest(manifest, item, localIdentifier, image));
+                    if (outcome == null) {
+                        throw new IllegalStateException("Upload adapter returned a null outcome");
+                    }
+                } catch (RuntimeException failure) {
+                    outcome = UploadOutcome.failed(errorMessage(failure));
                 }
             } catch (RuntimeException failure) {
-                outcome = UploadOutcome.failed(errorMessage(failure));
+                outcome = new UploadOutcome(
+                        ItemStatus.FAILED, null, "Image preparation failed: " + errorMessage(failure), 0);
             }
             Instant itemFinished = clock.instant();
             items.add(new BatchResultItem(
@@ -139,21 +155,20 @@ public class SidecarService {
         return new SidecarRunResult(result, false);
     }
 
-    private PreparedImage readStagedImage(Path stagingDir, ManifestItem item) {
+    private PreparedImage prepareStagedImage(Path stagingDir, ManifestItem item) {
         Path base = stagingDir.toAbsolutePath().normalize();
         Path stagedPath = base.resolve(item.stagedFile()).normalize();
         if (!stagedPath.startsWith(base)) {
             throw new IllegalArgumentException(
                     "Manifest item stagedFile resolves outside staging directory: " + item.stagedFile());
         }
+        byte[] originalBytes;
         try {
-            byte[] bytes = Files.readAllBytes(stagedPath);
-            int width = item.width() == null ? 0 : item.width();
-            int height = item.height() == null ? 0 : item.height();
-            return new PreparedImage(bytes, "image/jpeg", width, height);
+            originalBytes = Files.readAllBytes(stagedPath);
         } catch (IOException failure) {
             throw new UncheckedIOException("Failed to read staged file: " + stagedPath, failure);
         }
+        return imagePreparer.prepare(originalBytes);
     }
 
     private static List<TrackedAsset> mergeTracked(

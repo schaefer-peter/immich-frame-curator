@@ -14,5 +14,8 @@ public interface SidecarConfig {
     @WithDefault("/state")
     Path stateDir();
 
+    @WithDefault("/export")
+    Path exportDir();
+
     Optional<String> adapter();
 }

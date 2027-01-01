@@ -9,6 +9,10 @@ dependencies {
     implementation("io.quarkus:quarkus-arc")
     implementation("io.quarkus:quarkus-jackson")
 
+    implementation("com.twelvemonkeys.imageio:imageio-jpeg:3.12.0")
+    implementation("com.twelvemonkeys.imageio:imageio-tiff:3.12.0")
+    implementation("com.drewnoakes:metadata-extractor:2.19.0")
+
     testImplementation("io.quarkus:quarkus-junit5")
 }
 
