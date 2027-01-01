@@ -386,9 +386,9 @@ test_compose_requires_explicit_adapter_and_sidecar_read_only_staging() {
   fi
 }
 
-test_config_defaults_parity() {
-  local errors
-  errors="$(python3 - "$REPO_ROOT" <<'PY'
+config_parity_errors() {
+  local root="$1"
+  python3 - "$root" <<'PY'
 import re
 import sys
 from pathlib import Path
@@ -406,7 +406,14 @@ for rel in (
         match = re.match(r"^[A-Za-z0-9_.-]+=\$\{([A-Z0-9_]+):(.*)\}$", line.strip())
         if match:
             var, default = match.group(1), match.group(2)
-            properties[var] = default if default else "unset"
+            value = default if default else "unset"
+            if var in properties and properties[var] != value:
+                errors.append(
+                    f"conflicting defaults for {var} across application.properties files "
+                    f"({properties[var]} vs {value})"
+                )
+            else:
+                properties[var] = value
 
 readme_text = (root / "README.md").read_text()
 readme = {}
@@ -430,6 +437,8 @@ for line in compose_text.splitlines():
     match = re.match(r'^\s*([A-Z0-9_]+):\s*"\$\{\1:\?', line)
     if match:
         required_vars.add(match.group(1))
+if "CURATOR_EXCLUDED_EXTENSIONS" not in compose_defaults:
+    errors.append("could not read CURATOR_EXCLUDED_EXTENSIONS default from docker-compose.yml")
 
 env_path = root / ".env.example"
 if not env_path.is_file():
@@ -473,7 +482,11 @@ for var, default in sorted(compose_defaults.items()):
     if not default:
         continue
     if var == "CURATOR_DRY_RUN":
-        continue  # Compose intentionally overrides the application default; README notes it.
+        if default != "false":
+            errors.append(
+                f"docker-compose.yml CURATOR_DRY_RUN override expected false, got {default}"
+            )
+        continue
     if var not in properties:
         errors.append(f"docker-compose.yml default for {var} has no application.properties default to compare")
     elif properties[var] != default:
@@ -490,13 +503,52 @@ for extension in ("hif", "jp2", "psd", "svg", "3fr", "raw", "x3f"):
 for error in errors:
     print(error)
 PY
-)"
+}
+
+test_config_defaults_parity() {
+  local errors
+  if ! errors="$(config_parity_errors "$REPO_ROOT")"; then
+    fail "config parity checker did not run successfully"
+    return
+  fi
   if [[ -n "$errors" ]]; then
     while IFS= read -r line; do fail "$line"; done <<< "$errors"
   fi
 }
 
+test_config_defaults_parity_detects_drift() {
+  local fixture="$TEST_ROOT/config-parity-drift"
+  local errors
+  mkdir -p "$fixture/curator/src/main/resources" "$fixture/aura-sync-sidecar/src/main/resources"
+  cp "$REPO_ROOT/docker-compose.yml" "$fixture/docker-compose.yml"
+  cp "$REPO_ROOT/README.md" "$fixture/README.md"
+  cp "$REPO_ROOT/.env.example" "$fixture/.env.example"
+  cp "$REPO_ROOT/curator/src/main/resources/application.properties" \
+    "$fixture/curator/src/main/resources/application.properties"
+  cp "$REPO_ROOT/aura-sync-sidecar/src/main/resources/application.properties" \
+    "$fixture/aura-sync-sidecar/src/main/resources/application.properties"
+  sed -i 's/CURATOR_BATCH_SIZE:30/CURATOR_BATCH_SIZE:40/' \
+    "$fixture/curator/src/main/resources/application.properties"
+  if ! errors="$(config_parity_errors "$fixture")"; then
+    fail "config parity checker did not run successfully on drift fixture"
+    return
+  fi
+  if [[ "$errors" != *"README default for CURATOR_BATCH_SIZE"* ]]; then
+    fail "config parity checker did not report CURATOR_BATCH_SIZE drift: ${errors:-<no errors>}"
+  fi
+}
+
+test_config_defaults_parity_reports_checker_failure() {
+  local fixture="$TEST_ROOT/config-parity-missing"
+  mkdir -p "$fixture"
+  if config_parity_errors "$fixture" >/dev/null 2>&1; then
+    fail "config parity checker should fail when input files are missing"
+  fi
+}
+
 run_test config_defaults_parity test_config_defaults_parity
+run_test config_defaults_parity_detects_drift test_config_defaults_parity_detects_drift
+run_test config_defaults_parity_reports_checker_failure test_config_defaults_parity_reports_checker_failure
 
 run_test missing_manifest_and_new_batch_runs_post_sidecar test_missing_manifest_and_new_batch_runs_post_sidecar
 run_test open_batch_retry_then_curator_exit_3_is_expected_skip test_open_batch_retry_then_curator_exit_3_is_expected_skip
