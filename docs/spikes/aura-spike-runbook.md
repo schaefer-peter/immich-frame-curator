@@ -1,10 +1,10 @@
 # Manual Aura Aspen spike runbook
 
 - **Ticket:** [#24](https://github.com/schaefer-peter/immich-frame-curator/issues/24) (parent spec: [#20](https://github.com/schaefer-peter/immich-frame-curator/issues/20))
-- **Status:** **Pending human execution — NOT YET VERIFIED against a real Aspen.**
-- **Automation note:** The automated environment that authored this runbook has no live Aura credentials, no real Aspen frame, and no access to the operator's network. Nothing in this document is an observed result. All API details below are expectations collected from the community Python uploader references; they must be confirmed by a human operator against the real frame.
-- **Blocks:** the Java Aura API adapter ticket. Do not treat any private API detail as validated until the results file is completed with real observations.
-- **Results file:** [`docs/spikes/aura-spike-results.md`](aura-spike-results.md) — a fill-in template for the operator. It is intentionally still marked pending.
+- **Status:** **Completed — manually executed against a real Aspen on 2027-01-01.**
+- **Automation note:** The automated environment that authored this runbook has no live Aura credentials, no real Aspen frame, and no access to the operator's network. The runbook's API details were expectations collected from the community Python uploader references; they were confirmed or corrected by a human operator against the real frame. See the results file for observed behavior.
+- **Blocks:** the Java Aura API adapter ticket. The results file now records the validated behavior and deviations for the adapter.
+- **Results file:** [`docs/spikes/aura-spike-results.md`](aura-spike-results.md) — completed observations and deviations from the real Aspen.
 
 ## 1. Purpose and scope
 
