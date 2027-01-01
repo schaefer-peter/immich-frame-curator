@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -21,17 +22,84 @@ JAVA_MAIN_DIRS = (
     "curator/src/main/java",
     "aura-sync-sidecar/src/main/java",
 )
+SIDECAR_STATE_LAYOUT_FILE = (
+    "aura-sync-sidecar/src/main/java/dev/schaefer/immich/sidecar/config/SidecarStateLayout.java"
+)
 SIDECAR_SETTINGS_FILE = (
     "aura-sync-sidecar/src/main/java/dev/schaefer/immich/sidecar/application/SidecarRunSettings.java"
 )
-SIDECAR_SETTINGS_CONSTANTS = (
-    ("DEFAULT_DELAY_BETWEEN_ASSETS_MS", "sidecar.upload.delay-between-assets-ms", False),
-    ("DEFAULT_MAX_ATTEMPTS", "sidecar.upload.max-attempts", False),
-    ("DEFAULT_RETRY_BACKOFF_MS", "sidecar.upload.retry-backoff-ms", True),
-    ("DEFAULT_MIN_SUCCESS_RATIO", "sidecar.cleanup.min-success-ratio", False),
+# (label, source file, constant name, property key, kind)
+JAVA_CONSTANT_DEFAULTS = (
+    ("SidecarRunSettings", SIDECAR_SETTINGS_FILE, "DEFAULT_DELAY_BETWEEN_ASSETS_MS", "sidecar.upload.delay-between-assets-ms", "number"),
+    ("SidecarRunSettings", SIDECAR_SETTINGS_FILE, "DEFAULT_MAX_ATTEMPTS", "sidecar.upload.max-attempts", "number"),
+    ("SidecarRunSettings", SIDECAR_SETTINGS_FILE, "DEFAULT_RETRY_BACKOFF_MS", "sidecar.upload.retry-backoff-ms", "number-list"),
+    ("SidecarRunSettings", SIDECAR_SETTINGS_FILE, "DEFAULT_MIN_SUCCESS_RATIO", "sidecar.cleanup.min-success-ratio", "number"),
+    (
+        "SeasonalWindowFilter",
+        "curator/src/main/java/dev/schaefer/immich/curator/application/SeasonalWindowFilter.java",
+        "DEFAULT_EXCLUDED_EXTENSIONS",
+        "curator.excluded-extensions",
+        "string-list",
+    ),
+    (
+        "SeasonalCuratorService",
+        "curator/src/main/java/dev/schaefer/immich/curator/application/SeasonalCuratorService.java",
+        "DEFAULT_WINDOW_DAYS",
+        "curator.window-days",
+        "number",
+    ),
+    (
+        "BatchBalancer",
+        "curator/src/main/java/dev/schaefer/immich/curator/application/BatchBalancer.java",
+        "DEFAULT_MAX_PER_DAY",
+        "curator.max-per-day",
+        "number",
+    ),
+    (
+        "BatchBalancer",
+        "curator/src/main/java/dev/schaefer/immich/curator/application/BatchBalancer.java",
+        "DEFAULT_MAX_PER_YEAR",
+        "curator.max-per-year",
+        "number",
+    ),
+    (
+        "ImmichRestAssetSource",
+        "curator/src/main/java/dev/schaefer/immich/curator/adapters/immich/ImmichRestAssetSource.java",
+        "DEFAULT_MAX_PAGES",
+        "immich.search.max-pages",
+        "number",
+    ),
+    (
+        "ImmichRestAssetSource",
+        "curator/src/main/java/dev/schaefer/immich/curator/adapters/immich/ImmichRestAssetSource.java",
+        "DEFAULT_DOWNLOAD_ATTEMPTS",
+        "immich.download.max-attempts",
+        "number",
+    ),
+    (
+        "ImmichRestAssetSource",
+        "curator/src/main/java/dev/schaefer/immich/curator/adapters/immich/ImmichRestAssetSource.java",
+        "DEFAULT_DOWNLOAD_RETRY_DELAY_MS",
+        "immich.download.retry-delay-ms",
+        "number",
+    ),
 )
+CONTAINERFILES = (
+    "curator/Containerfile.jvm",
+    "aura-sync-sidecar/Containerfile.jvm",
+)
+CURATOR_CONTAINER_ENV = ("CURATOR_STAGING_DIR", "CURATOR_STATE_FILE")
+SIDECAR_CONTAINER_ENV = ("SIDECAR_STAGING_DIR", "SIDECAR_STATE_DIR", "SIDECAR_EXPORT_DIR")
 HOST_DIR_VARS = ("STAGING_HOST_DIR", "STATE_HOST_DIR", "EXPORT_HOST_DIR")
 REQUIRED_EXTENSIONS = ("hif", "jp2", "psd", "svg", "3fr", "raw", "x3f")
+
+
+@dataclass
+class ComposeConfig:
+    variables: set[str]
+    defaults: dict[str, str]
+    required: set[str]
+    fixed_env: dict[str, str]
 
 
 def read_required(root: Path, relative: str, errors: list[str]) -> str | None:
@@ -70,10 +138,6 @@ def load_properties(root: Path, errors: list[str]) -> tuple[dict[str, str], dict
             else:
                 env_defaults[var] = value
     return property_defaults, env_defaults
-
-
-def load_readme(root: Path, errors: list[str]) -> str | None:
-    return read_required(root, "README.md", errors)
 
 
 def strip_java_comments(source: str) -> str:
@@ -283,58 +347,92 @@ def normalize_number(raw: str) -> Decimal | str:
         return raw.strip()
 
 
-def parse_sidecar_run_settings(root: Path, errors: list[str]) -> dict[str, str]:
-    source_text = read_required(root, SIDECAR_SETTINGS_FILE, errors)
-    if source_text is None:
-        return {}
-    source = strip_java_comments(source_text)
-    values: dict[str, str] = {}
-    for match in re.finditer(
-        r"\bstatic\s+final\s+(?:long|int|double)\s+(DEFAULT_[A-Z0-9_]+)\s*=\s*([^;]+);",
-        source,
-    ):
-        numbers = re.findall(r"-?\d+(?:\.\d+)?", match.group(2))
-        if numbers:
-            values[match.group(1)] = numbers[0]
-    for match in re.finditer(
-        r"\bstatic\s+final\s+List\s*<\s*Long\s*>\s+(DEFAULT_[A-Z0-9_]+)\s*=\s*List\.of\(([^)]*)\)\s*;",
-        source,
-    ):
-        values[match.group(1)] = ",".join(re.findall(r"-?\d+(?:\.\d+)?", match.group(2)))
-    return values
+def parse_java_constant(source: str, name: str, kind: str) -> str | None:
+    if kind == "number":
+        match = re.search(
+            rf"\bstatic\s+final\s+(?:long|int|double)\s+{name}\s*=\s*([^;]+);",
+            source,
+        )
+        if not match:
+            return None
+        numbers = re.findall(r"-?\d+(?:\.\d+)?", match.group(1))
+        return numbers[0] if numbers else None
+    if kind == "number-list":
+        match = re.search(
+            rf"\bstatic\s+final\s+List\s*<\s*Long\s*>\s+{name}\s*=\s*List\.of\(([^)]*)\)\s*;",
+            source,
+            re.S,
+        )
+        if not match:
+            return None
+        return ",".join(re.findall(r"-?\d+(?:\.\d+)?", match.group(1)))
+    if kind == "string-list":
+        match = re.search(
+            rf"\bstatic\s+final\s+List\s*<\s*String\s*>\s+{name}\s*=\s*List\.of\((.*?)\)\s*;",
+            source,
+            re.S,
+        )
+        if not match:
+            return None
+        parts = re.findall(r'"((?:[^"\\]|\\.)*)"', match.group(1))
+        return ",".join(unescape_java_string(part) for part in parts)
+    raise ValueError(f"unknown constant kind: {kind}")
 
 
-def check_sidecar_run_settings(
-    property_defaults: dict[str, str], errors: list[str], root: Path
+def check_java_constant_defaults(
+    root: Path, property_defaults: dict[str, str], errors: list[str]
 ) -> None:
-    settings = parse_sidecar_run_settings(root, errors)
-    for constant, prop, is_list in SIDECAR_SETTINGS_CONSTANTS:
-        if constant not in settings:
-            errors.append(f"SidecarRunSettings constant {constant} is missing")
+    sources: dict[str, str | None] = {}
+    for label, relative, constant, prop, kind in JAVA_CONSTANT_DEFAULTS:
+        if relative not in sources:
+            text = read_required(root, relative, errors)
+            sources[relative] = strip_java_comments(text) if text is not None else None
+        source = sources[relative]
+        if source is None:
+            continue
+        actual = parse_java_constant(source, constant, kind)
+        if actual is None:
+            errors.append(f"{label} constant {constant} is missing")
             continue
         expected = property_defaults.get(prop)
         if expected is None:
-            errors.append(f"SidecarRunSettings constant {constant} has no application.properties default {prop}")
+            errors.append(f"{label} constant {constant} has no application.properties default {prop}")
             continue
-        actual_tokens = [token for token in settings[constant].split(",") if token]
-        expected_tokens = [token for token in expected.split(",") if token]
-        try:
-            if is_list:
+        if kind == "number":
+            matches = normalize_number(actual) == normalize_number(expected)
+        else:
+            actual_tokens = [token.strip() for token in actual.split(",") if token.strip()]
+            expected_tokens = [token.strip() for token in expected.split(",") if token.strip()]
+            if kind == "number-list":
                 matches = [normalize_number(token) for token in actual_tokens] == [
                     normalize_number(token) for token in expected_tokens
                 ]
             else:
-                matches = (
-                    len(actual_tokens) == 1
-                    and len(expected_tokens) == 1
-                    and normalize_number(actual_tokens[0]) == normalize_number(expected_tokens[0])
-                )
-        except Exception:
-            matches = False
+                matches = actual_tokens == expected_tokens
         if not matches:
             errors.append(
-                f"SidecarRunSettings {constant} ({settings[constant]}) differs from "
+                f"{label} {constant} ({actual}) differs from "
                 f"application.properties {prop} ({expected})"
+            )
+
+    sidecar_source = sources.get(SIDECAR_SETTINGS_FILE)
+    if sidecar_source is not None:
+        known = {
+            constant
+            for _, relative, constant, _, _ in JAVA_CONSTANT_DEFAULTS
+            if relative == SIDECAR_SETTINGS_FILE
+        }
+        declared = set(
+            re.findall(
+                r"\bstatic\s+final\s+[\w<>?,\s]+\s+(DEFAULT_[A-Z0-9_]+)\s*=",
+                sidecar_source,
+            )
+        )
+        unknown = sorted(declared - known)
+        if unknown:
+            errors.append(
+                "SidecarRunSettings constants not covered by parity checker: "
+                + ", ".join(unknown)
             )
 
 
@@ -347,18 +445,34 @@ def parse_readme_table(readme_text: str) -> dict[str, str]:
     return table
 
 
+def derived_token_cache_default(root: Path, errors: list[str]) -> str | None:
+    source_text = read_required(root, SIDECAR_STATE_LAYOUT_FILE, errors)
+    if source_text is None:
+        return None
+    source = strip_java_comments(source_text)
+    values: dict[str, str] = {}
+    for name in ("SIDECAR_DIRECTORY", "TOKEN_CACHE_FILE"):
+        match = re.search(rf'\b{name}\s*=\s*"([^"]*)"\s*;', source)
+        if not match:
+            errors.append(f"SidecarStateLayout constant {name} is missing")
+            return None
+        values[name] = match.group(1)
+    return f"<state>/{values['SIDECAR_DIRECTORY']}/{values['TOKEN_CACHE_FILE']}"
+
+
 def check_properties_against_readme(
-    properties: dict[str, str], readme_text: str, errors: list[str]
+    root: Path, properties: dict[str, str], readme_text: str, errors: list[str]
 ) -> None:
     readme = parse_readme_table(readme_text)
+    expected_token_cache = derived_token_cache_default(root, errors)
     for var, default in sorted(properties.items()):
         if var not in readme:
             errors.append(f"README configuration table is missing {var}")
         elif var == "AURA_TOKEN_CACHE_FILE":
-            if readme[var] != "<state>/sidecar/aura-token.json":
+            if expected_token_cache is not None and readme[var] != expected_token_cache:
                 errors.append(
                     f"README default for {var} ({readme[var]}) differs from expected derived default "
-                    "<state>/sidecar/aura-token.json"
+                    f"{expected_token_cache}"
                 )
         elif readme[var] != default:
             errors.append(
@@ -366,26 +480,43 @@ def check_properties_against_readme(
             )
 
 
-def parse_compose(
-    compose_text: str, errors: list[str]
-) -> tuple[set[str], dict[str, str], set[str]]:
+def parse_compose(compose_text: str, errors: list[str]) -> ComposeConfig:
     compose_vars: set[str] = set()
     compose_defaults: dict[str, str] = {}
     required_vars: set[str] = set()
+    fixed_env: dict[str, str] = {}
     for line in compose_text.splitlines():
         if line.strip().startswith("#"):
             continue
         for match in re.finditer(r"\$\{([A-Z0-9_]+)", line):
             compose_vars.add(match.group(1))
-        match = re.match(r'^\s*([A-Z0-9_]+):\s*"\$\{\1:-([^}]*)\}"', line)
-        if match:
-            compose_defaults[match.group(1)] = match.group(2)
-        match = re.match(r'^\s*([A-Z0-9_]+):\s*"\$\{\1:\?', line)
-        if match:
-            required_vars.add(match.group(1))
+        env_line = re.match(r"^\s*([A-Z][A-Z0-9_]*):\s*(.*?)\s*$", line)
+        if not env_line:
+            continue
+        key = env_line.group(1)
+        value = env_line.group(2)
+        if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+            value = value[1:-1]
+        interpolation = re.match(r"^\$\{([A-Z0-9_]+)(?::([-?])([^}]*))?\}$", value)
+        if interpolation:
+            inner, operator, rest = interpolation.group(1), interpolation.group(2), interpolation.group(3) or ""
+            if inner != key:
+                errors.append(
+                    f"docker-compose.yml env {key} interpolates different variable {inner}"
+                )
+            elif operator == "-":
+                compose_defaults[key] = rest
+            elif operator == "?":
+                required_vars.add(key)
+            else:
+                errors.append(
+                    f"docker-compose.yml env {key} must use explicit :- default or :? required interpolation"
+                )
+        elif "${" not in value:
+            fixed_env[key] = value
     if "CURATOR_EXCLUDED_EXTENSIONS" not in compose_defaults:
         errors.append("could not read CURATOR_EXCLUDED_EXTENSIONS default from docker-compose.yml")
-    return compose_vars, compose_defaults, required_vars
+    return ComposeConfig(compose_vars, compose_defaults, required_vars, fixed_env)
 
 
 def check_env_example(
@@ -420,10 +551,28 @@ def check_readme_env_template(
     readme_text: str, known_env_vars: set[str], errors: list[str]
 ) -> None:
     duplicated: set[str] = set()
+    in_fence = False
+    block_vars: set[str] = set()
+
+    def flush_block() -> None:
+        if len(block_vars) >= 2:
+            duplicated.update(block_vars)
+        block_vars.clear()
+
     for line in readme_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            if in_fence:
+                flush_block()
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            continue
         match = re.match(r"^\s*(?:#\s*)?(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=", line)
         if match and match.group(1) in known_env_vars:
-            duplicated.add(match.group(1))
+            block_vars.add(match.group(1))
+    if in_fence:
+        flush_block()
     if duplicated:
         errors.append(
             "README appears to duplicate .env template entries: "
@@ -470,7 +619,7 @@ def check_curator_dry_run_override(
 
 
 def check_host_path_defaults(
-    compose_text: str, readme_text: str, errors: list[str]
+    root: Path, compose_text: str, readme_text: str, errors: list[str]
 ) -> None:
     active_compose = "\n".join(
         line for line in compose_text.splitlines() if not line.strip().startswith("#")
@@ -493,20 +642,130 @@ def check_host_path_defaults(
         r"\s*defaults\s+`([^`]*)`,\s*`([^`]*)`,\s*`([^`]*)`",
         readme_text,
     )
+    readme_host_defaults: dict[str, str] = {}
     if not documented:
         errors.append(
             "could not read STAGING_HOST_DIR/STATE_HOST_DIR/EXPORT_HOST_DIR defaults from README"
         )
+    else:
+        readme_host_defaults = dict(zip(HOST_DIR_VARS, documented.groups()))
+        for var in HOST_DIR_VARS:
+            if var not in compose_host_defaults:
+                continue
+            if compose_host_defaults[var] != readme_host_defaults[var]:
+                errors.append(
+                    f"README default for {var} ({readme_host_defaults[var]}) differs from "
+                    f"docker-compose.yml ({compose_host_defaults[var]})"
+                )
+
+    wrapper_text = read_required(root, "scripts/run-curation.sh", errors)
+    if wrapper_text is None:
         return
-    readme_host_defaults = dict(zip(HOST_DIR_VARS, documented.groups()))
-    for var in HOST_DIR_VARS:
-        if var not in compose_host_defaults:
-            continue
-        if compose_host_defaults[var] != readme_host_defaults[var]:
+    wrapper_default = re.search(
+        r'STAGING_HOST_DIR="?\$\{STAGING_HOST_DIR:-([^}]*)\}"?',
+        wrapper_text,
+    )
+    if not wrapper_default:
+        errors.append("scripts/run-curation.sh is missing a STAGING_HOST_DIR fallback default")
+        return
+    fallback = wrapper_default.group(1)
+    expected_fallback = compose_host_defaults.get("STAGING_HOST_DIR") or readme_host_defaults.get(
+        "STAGING_HOST_DIR"
+    )
+    if expected_fallback is not None and fallback != expected_fallback:
+        errors.append(
+            f"run-curation.sh default for STAGING_HOST_DIR ({fallback}) differs from "
+            f"docker-compose.yml/README ({expected_fallback})"
+        )
+
+
+def parse_containerfile_env(root: Path, relative: str, errors: list[str]) -> dict[str, str]:
+    text = read_required(root, relative, errors)
+    if text is None:
+        return {}
+    lines = text.splitlines()
+    env: dict[str, str] = {}
+    index = 0
+    while index < len(lines):
+        stripped = lines[index].strip()
+        if stripped.startswith("ENV "):
+            instruction = stripped[4:].strip()
+            while instruction.endswith("\\") and index + 1 < len(lines):
+                instruction = instruction[:-1].rstrip()
+                index += 1
+                instruction += " " + lines[index].strip()
+            for match in re.finditer(r"([A-Z][A-Z0-9_]*)=([^\s\\]+)", instruction):
+                env[match.group(1)] = match.group(2)
+        index += 1
+    return env
+
+
+def check_fixed_compose_env(
+    root: Path, compose: ComposeConfig, readme_text: str, errors: list[str]
+) -> None:
+    curator_env = parse_containerfile_env(root, "curator/Containerfile.jvm", errors)
+    sidecar_env = parse_containerfile_env(root, "aura-sync-sidecar/Containerfile.jvm", errors)
+    container_env = {**curator_env, **sidecar_env}
+    for var in CURATOR_CONTAINER_ENV:
+        if var not in curator_env:
+            errors.append(f"curator/Containerfile.jvm must define ENV {var}")
+    for var in SIDECAR_CONTAINER_ENV:
+        if var not in sidecar_env:
+            errors.append(f"aura-sync-sidecar/Containerfile.jvm must define ENV {var}")
+
+    for var, value in sorted(container_env.items()):
+        if var not in compose.fixed_env:
             errors.append(
-                f"README default for {var} ({readme_host_defaults[var]}) differs from "
-                f"docker-compose.yml ({compose_host_defaults[var]})"
+                f"docker-compose.yml must set fixed env {var} to match Containerfile ({value})"
             )
+        elif compose.fixed_env[var] != value:
+            errors.append(
+                f"docker-compose.yml fixed env for {var} ({compose.fixed_env[var]}) differs "
+                f"from Containerfile ({value})"
+            )
+
+    for var in ("CURATOR_STAGING_DIR", "CURATOR_STATE_FILE", "CURATOR_SIDECAR_RESULTS_DIR"):
+        match = re.search(rf"`{var}=([^`]+)`", readme_text)
+        if not match:
+            errors.append(f"README must document the {var} Compose override")
+            continue
+        documented = match.group(1)
+        if var not in compose.fixed_env:
+            errors.append(f"docker-compose.yml must set fixed env {var} documented by README")
+        elif compose.fixed_env[var] != documented:
+            errors.append(
+                f"README documented Compose override for {var} ({documented}) differs from "
+                f"docker-compose.yml ({compose.fixed_env[var]})"
+            )
+
+    sidecar_image_doc = re.search(
+        r"The sidecar image defaults to `([^`]+)`, `([^`]+)`, `([^`]+)`\s+via\s+"
+        r"`SIDECAR_STAGING_DIR`, `SIDECAR_STATE_DIR`, `SIDECAR_EXPORT_DIR`",
+        readme_text,
+    )
+    if not sidecar_image_doc:
+        errors.append("could not read sidecar image default directories from README")
+    else:
+        for var, documented in zip(SIDECAR_CONTAINER_ENV, sidecar_image_doc.groups()):
+            if var in sidecar_env and sidecar_env[var] != documented:
+                errors.append(
+                    f"README image default for {var} ({documented}) differs from "
+                    f"Containerfile ({sidecar_env[var]})"
+                )
+
+    curator_image_doc = re.search(
+        r"The curator image defaults to `([^`]+)` and\s+`([^`]+)`",
+        readme_text,
+    )
+    if not curator_image_doc:
+        errors.append("could not read curator image default directories from README")
+    else:
+        for var, documented in zip(CURATOR_CONTAINER_ENV, curator_image_doc.groups()):
+            if var in curator_env and curator_env[var] != documented:
+                errors.append(
+                    f"README image default for {var} ({documented}) differs from "
+                    f"Containerfile ({curator_env[var]})"
+                )
 
 
 def check_compose_defaults(
@@ -540,34 +799,33 @@ def check_excluded_extensions(properties: dict[str, str], errors: list[str]) -> 
 def collect_errors(root: Path) -> list[str]:
     errors: list[str] = []
     property_defaults, env_defaults = load_properties(root, errors)
-    readme_text = load_readme(root, errors)
+    readme_text = read_required(root, "README.md", errors)
     compose_text = read_required(root, "docker-compose.yml", errors)
-    compose_vars: set[str] = set()
-    compose_defaults: dict[str, str] = {}
-    required_vars: set[str] = set()
+    compose = ComposeConfig(set(), {}, set(), {})
     if compose_text is not None:
-        compose_vars, compose_defaults, required_vars = parse_compose(compose_text, errors)
+        compose = parse_compose(compose_text, errors)
         check_compose_contract(compose_text, errors)
 
-    env_vars = check_env_example(root, compose_vars, required_vars, errors)
+    env_vars = check_env_example(root, compose.variables, compose.required, errors)
 
     if compose_text is not None and readme_text is not None:
-        check_host_path_defaults(compose_text, readme_text, errors)
-        check_curator_dry_run_override(compose_defaults, readme_text, errors)
+        check_host_path_defaults(root, compose_text, readme_text, errors)
+        check_curator_dry_run_override(compose.defaults, readme_text, errors)
+        check_fixed_compose_env(root, compose, readme_text, errors)
 
     if readme_text is not None:
         if ".env.example" not in readme_text:
             errors.append("README must reference .env.example instead of duplicating the env template")
         check_readme_env_template(
-            readme_text, env_vars | compose_vars | set(env_defaults), errors
+            readme_text, env_vars | compose.variables | set(env_defaults), errors
         )
-        check_properties_against_readme(env_defaults, readme_text, errors)
+        check_properties_against_readme(root, env_defaults, readme_text, errors)
 
     if compose_text is not None:
-        check_compose_defaults(compose_defaults, env_defaults, errors)
+        check_compose_defaults(compose.defaults, env_defaults, errors)
     java_defaults = parse_java_config_defaults(root, errors)
     check_java_defaults(property_defaults, java_defaults, errors)
-    check_sidecar_run_settings(property_defaults, errors, root)
+    check_java_constant_defaults(root, property_defaults, errors)
     check_excluded_extensions(env_defaults, errors)
     return errors
 
