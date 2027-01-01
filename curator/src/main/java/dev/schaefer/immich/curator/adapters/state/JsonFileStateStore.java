@@ -30,8 +30,16 @@ import tools.jackson.databind.node.ObjectNode;
 @ApplicationScoped
 public class JsonFileStateStore implements CuratorStateStore {
 
-    static final int CURRENT_SCHEMA_VERSION = 3;
+    static final int CURRENT_SCHEMA_VERSION = 4;
 
+    private static final Set<String> V4_FIELDS = Set.of(
+            "schemaVersion",
+            "lastSuccessfulRunDate",
+            "lastShownAt",
+            "uploadedAssets",
+            "pendingUploads",
+            "discardedBatchIds",
+            "reconciledBatchIds");
     private static final Set<String> V3_FIELDS = Set.of(
             "schemaVersion", "lastSuccessfulRunDate", "lastShownAt", "uploadedAssets", "pendingUploads");
     private static final Set<String> V2_FIELDS =
@@ -73,12 +81,14 @@ public class JsonFileStateStore implements CuratorStateStore {
         if (dryRun) {
             return;
         }
-        StateDocument document = new StateDocument(
+        StateDocumentV4 document = new StateDocumentV4(
                 CURRENT_SCHEMA_VERSION,
                 state.lastSuccessfulRunDate(),
                 state.lastShownAt(),
                 state.uploadedAssets(),
-                state.pendingUploads());
+                state.pendingUploads(),
+                state.discardedBatchIds(),
+                state.reconciledBatchIds());
         try {
             AtomicFiles.writeJson(stateFile, document, objectMapper);
         } catch (IOException failure) {
@@ -134,7 +144,8 @@ public class JsonFileStateStore implements CuratorStateStore {
             expectedFields = switch (version) {
                 case 1 -> V1_FIELDS;
                 case 2 -> V2_FIELDS;
-                default -> V3_FIELDS;
+                case 3 -> V3_FIELDS;
+                default -> V4_FIELDS;
             };
         }
         Set<String> actualFields = new HashSet<>(object.propertyNames());
@@ -151,13 +162,33 @@ public class JsonFileStateStore implements CuratorStateStore {
         }
         if (version == CURRENT_SCHEMA_VERSION) {
             validateV2Collections(object, uploadedNode);
-            JsonNode runDateNode = object.get("lastSuccessfulRunDate");
-            if (runDateNode == null || (!runDateNode.isNull() && !runDateNode.isString())) {
-                throw invalid("lastSuccessfulRunDate must be a date string or null");
-            }
-            StateDocument document;
+            validateRunDate(object);
+            validateBatchIdArrays(object);
+            StateDocumentV4 document;
             try {
-                document = objectMapper.treeToValue(object, StateDocument.class);
+                document = objectMapper.treeToValue(object, StateDocumentV4.class);
+            } catch (RuntimeException failure) {
+                throw invalid("failed to parse state fields: " + failure.getMessage(), failure);
+            }
+            validateLastShownAt(document.lastShownAt());
+            validateUploadedAssets(document.uploadedAssets());
+            validatePendingUploads(document.pendingUploads());
+            validateBatchIds(document.discardedBatchIds(), "discardedBatchIds");
+            validateBatchIds(document.reconciledBatchIds(), "reconciledBatchIds");
+            return new CuratorState(
+                    document.lastShownAt(),
+                    document.uploadedAssets(),
+                    document.pendingUploads(),
+                    document.lastSuccessfulRunDate(),
+                    document.discardedBatchIds(),
+                    document.reconciledBatchIds());
+        }
+        if (version == 3) {
+            validateV2Collections(object, uploadedNode);
+            validateRunDate(object);
+            StateDocumentV3 document;
+            try {
+                document = objectMapper.treeToValue(object, StateDocumentV3.class);
             } catch (RuntimeException failure) {
                 throw invalid("failed to parse state fields: " + failure.getMessage(), failure);
             }
@@ -201,6 +232,37 @@ public class JsonFileStateStore implements CuratorStateStore {
         // Older upload records have no sink attribution and may contain Immich ID fallbacks,
         // so they are dropped during migration to avoid claiming or deleting unknown items.
         return new CuratorState(document.lastShownAt(), List.of(), List.of(), null);
+    }
+
+    private void validateRunDate(ObjectNode object) {
+        JsonNode runDateNode = object.get("lastSuccessfulRunDate");
+        if (runDateNode == null || (!runDateNode.isNull() && !runDateNode.isString())) {
+            throw invalid("lastSuccessfulRunDate must be a date string or null");
+        }
+    }
+
+    private void validateBatchIdArrays(ObjectNode object) {
+        for (String field : List.of("discardedBatchIds", "reconciledBatchIds")) {
+            JsonNode node = object.get(field);
+            if (node == null || !node.isArray()) {
+                throw invalid(field + " must be an array");
+            }
+        }
+    }
+
+    private void validateBatchIds(List<String> batchIds, String field) {
+        if (batchIds == null) {
+            throw invalid(field + " must be an array");
+        }
+        Set<String> seen = new HashSet<>();
+        for (String batchId : batchIds) {
+            if (isBlank(batchId)) {
+                throw invalid(field + " entries must be non-blank strings");
+            }
+            if (!seen.add(batchId)) {
+                throw invalid("duplicate " + field + " entry: " + batchId);
+            }
+        }
     }
 
     private void validateV2Collections(ObjectNode object, JsonNode uploadedNode) {
@@ -291,7 +353,17 @@ public class JsonFileStateStore implements CuratorStateStore {
         return value == null || value.isBlank();
     }
 
-    record StateDocument(
+    record StateDocumentV4(
+            int schemaVersion,
+            LocalDate lastSuccessfulRunDate,
+            Map<String, Instant> lastShownAt,
+            List<UploadedAsset> uploadedAssets,
+            List<PendingUpload> pendingUploads,
+            List<String> discardedBatchIds,
+            List<String> reconciledBatchIds) {
+    }
+
+    record StateDocumentV3(
             int schemaVersion,
             LocalDate lastSuccessfulRunDate,
             Map<String, Instant> lastShownAt,
