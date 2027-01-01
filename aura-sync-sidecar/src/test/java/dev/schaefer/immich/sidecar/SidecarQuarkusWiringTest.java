@@ -46,6 +46,10 @@ class SidecarQuarkusWiringTest {
         assertEquals(Path.of("/state"), config.stateDir());
         assertEquals(Path.of("/export"), config.exportDir());
         assertTrue(config.adapter().map(String::isBlank).orElse(true));
+        assertEquals(2000, config.upload().delayBetweenAssetsMs());
+        assertEquals(3, config.upload().maxAttempts());
+        assertEquals("2000,4000,8000", config.upload().retryBackoffMs());
+        assertEquals(1.0, config.cleanup().minSuccessRatio());
         assertEquals("https://api.pushd.com/v5", config.aura().apiBaseUrl());
         assertEquals("us-east-1", config.aura().cognitoRegion());
         assertEquals(

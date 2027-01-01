@@ -102,7 +102,9 @@ public final class DefaultAuraS3Uploader implements AuraS3Uploader {
             HttpResponse<String> response = httpClient.send(
                     request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                throw new AuraApiException(operation + " failed with HTTP " + response.statusCode());
+                throw new AuraApiException(
+                        operation + " failed with HTTP " + response.statusCode(),
+                        isRetryableStatus(response.statusCode()));
             }
             String responseBody = response.body();
             if (responseBody == null || responseBody.isBlank()) {
@@ -110,7 +112,7 @@ public final class DefaultAuraS3Uploader implements AuraS3Uploader {
             }
             return OBJECT_MAPPER.readTree(responseBody);
         } catch (IOException failure) {
-            throw new AuraApiException(operation + " transport failed");
+            throw AuraApiException.retryable(operation + " transport failed");
         } catch (InterruptedException failure) {
             Thread.currentThread().interrupt();
             throw new AuraApiException(operation + " was interrupted");
@@ -177,16 +179,22 @@ public final class DefaultAuraS3Uploader implements AuraS3Uploader {
             HttpResponse<String> response = httpClient.send(
                     httpRequest, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                throw new AuraApiException("S3 PutObject failed with HTTP " + response.statusCode());
+                throw new AuraApiException(
+                        "S3 PutObject failed with HTTP " + response.statusCode(),
+                        isRetryableStatus(response.statusCode()));
             }
             String etag = response.headers().firstValue("etag").orElse(null);
             return new AuraS3UploadResult(request.key(), etag);
         } catch (IOException failure) {
-            throw new AuraApiException("S3 PutObject transport failed");
+            throw AuraApiException.retryable("S3 PutObject transport failed");
         } catch (InterruptedException failure) {
             Thread.currentThread().interrupt();
             throw new AuraApiException("S3 PutObject was interrupted");
         }
+    }
+
+    private static boolean isRetryableStatus(int statusCode) {
+        return statusCode == 429 || (statusCode >= 500 && statusCode <= 599);
     }
 
     private static byte[] signingKey(String secretKey, String date, String region) {

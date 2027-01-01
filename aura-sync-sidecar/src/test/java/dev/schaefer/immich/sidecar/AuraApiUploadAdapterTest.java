@@ -22,6 +22,8 @@ import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3UploadResult;
 import dev.schaefer.immich.sidecar.adapters.upload.aura.AuraS3Uploader;
 import dev.schaefer.immich.sidecar.domain.LocalIdentifiers;
 import dev.schaefer.immich.sidecar.domain.PreparedImage;
+import dev.schaefer.immich.sidecar.ports.CleanupOutcome;
+import dev.schaefer.immich.sidecar.ports.CleanupRequest;
 import dev.schaefer.immich.sidecar.ports.UploadOutcome;
 import dev.schaefer.immich.sidecar.ports.UploadRequest;
 import java.io.IOException;
@@ -376,7 +378,42 @@ class AuraApiUploadAdapterTest {
         assertTrue(outcome.error().contains("HTTP 500"), outcome.error());
         assertFalse(outcome.error().contains("token-secret"), outcome.error());
         assertTrue(outcome.error().contains("REDACTED"), outcome.error());
+        assertTrue(outcome.retryable());
         assertEquals(1, httpClient.requests.size());
+    }
+
+    @Test
+    void classifiesRateLimitServerAndNetworkErrorsAsRetryableBut401AsPermanent() {
+        AuraApiConfig config = tokenConfig();
+
+        for (int status : List.of(429, 503, 500)) {
+            FakeAuraHttpClient httpClient = new FakeAuraHttpClient(
+                    request -> json(status, "{\"error\":\"temporary upstream failure\"}"));
+            AuraApiUploadAdapter adapter = new AuraApiUploadAdapter(config, httpClient, new FakeS3Uploader());
+
+            UploadOutcome outcome = adapter.upload(uploadRequest());
+
+            assertEquals(ItemStatus.FAILED, outcome.status(), "HTTP " + status);
+            assertTrue(outcome.retryable(), "HTTP " + status);
+            assertTrue(outcome.error().contains(String.valueOf(status)), outcome.error());
+            assertEquals(1, httpClient.requests.size());
+        }
+
+        FakeAuraHttpClient unauthorized = new FakeAuraHttpClient(
+                request -> json(401, "{\"error\":\"bad token token-secret\"}"));
+        UploadOutcome unauthorizedOutcome =
+                new AuraApiUploadAdapter(config, unauthorized, new FakeS3Uploader()).upload(uploadRequest());
+        assertEquals(ItemStatus.FAILED, unauthorizedOutcome.status());
+        assertFalse(unauthorizedOutcome.retryable());
+
+        FakeAuraHttpClient networkFailure = new FakeAuraHttpClient(request -> {
+            throw new IllegalStateException("connection reset");
+        });
+        UploadOutcome networkOutcome =
+                new AuraApiUploadAdapter(config, networkFailure, new FakeS3Uploader()).upload(uploadRequest());
+        assertEquals(ItemStatus.FAILED, networkOutcome.status());
+        assertTrue(networkOutcome.retryable());
+        assertTrue(networkOutcome.error().contains("connection reset"), networkOutcome.error());
     }
 
     @Test
@@ -541,6 +578,114 @@ class AuraApiUploadAdapterTest {
 
         assertEquals(ItemStatus.FAILED, outcome.status());
         assertTrue(outcome.error().toLowerCase().contains("capturedat"), outcome.error());
+    }
+
+    @Test
+    void cleanupRemovesOnlyRequestedAssetsThroughRemoveAssetEndpointWithAuthHeaders() {
+        AuraApiConfig config = tokenConfig();
+        List<String> attemptedSinkIds = new ArrayList<>();
+        FakeAuraHttpClient httpClient = new FakeAuraHttpClient(request -> {
+            String path = request.uri().getPath();
+            if (path.equals("/v5/frames.json")) {
+                return json(200, "{\"frames\":[{\"id\":\"frame-1\"}]}");
+            }
+            if (path.equals("/v5/frames/frame-1/remove_asset.json")) {
+                try {
+                    JsonNode body = objectMapper.readTree(request.body());
+                    attemptedSinkIds.add(body.at("/assets/0/asset_id").asString());
+                } catch (RuntimeException failure) {
+                    throw failure;
+                }
+                return json(200, "{\"number_failed\":0}");
+            }
+            throw new AssertionError("Unexpected request: " + request.method() + " " + request.uri());
+        });
+        AuraApiUploadAdapter adapter = new AuraApiUploadAdapter(config, httpClient, new FakeS3Uploader());
+        CleanupRequest cleanupRequest = new CleanupRequest("aura", Set.of("sink-2", "sink-1"));
+
+        CleanupOutcome outcome = adapter.cleanup(cleanupRequest);
+
+        assertTrue(outcome.success());
+        assertEquals(Set.of("sink-1", "sink-2"), outcome.removedSinkAssetIds());
+        assertTrue(outcome.failedSinkAssetIds().isEmpty());
+        assertNull(outcome.error());
+        assertEquals(List.of("sink-1", "sink-2"), attemptedSinkIds);
+        List<AuraHttpRequest> requests = httpClient.requests;
+        assertEquals(3, requests.size());
+        assertEquals("/v5/frames.json", requests.get(0).uri().getPath());
+        for (AuraHttpRequest removeRequest : requests.subList(1, requests.size())) {
+            assertEquals("POST", removeRequest.method());
+            assertEquals(
+                    "https://api.pushd.com/v5/frames/frame-1/remove_asset.json",
+                    removeRequest.uri().toString());
+            assertEquals("user-1", removeRequest.headers().get("x-user-id"));
+            assertEquals("token-secret", removeRequest.headers().get("x-token-auth"));
+            assertFalse(removeRequest.body().contains("token-secret"), removeRequest.body());
+        }
+    }
+
+    @Test
+    void cleanupWithNoTrackedIdsDoesNotCallApi() {
+        AuraApiConfig config = tokenConfig();
+        FakeAuraHttpClient httpClient = new FakeAuraHttpClient(
+                request -> {
+                    throw new AssertionError("HTTP must not be called for empty cleanup");
+                });
+        AuraApiUploadAdapter adapter = new AuraApiUploadAdapter(config, httpClient, new FakeS3Uploader());
+
+        CleanupOutcome outcome = adapter.cleanup(new CleanupRequest("aura", Set.of()));
+
+        assertTrue(outcome.success());
+        assertTrue(outcome.removedSinkAssetIds().isEmpty());
+        assertTrue(outcome.failedSinkAssetIds().isEmpty());
+        assertTrue(httpClient.requests.isEmpty());
+    }
+
+    @Test
+    void cleanupFailureReportsFailedIdsAndRetainsErrorWithoutSecretLeak() {
+        AuraApiConfig config = tokenConfig();
+        FakeAuraHttpClient httpClient = new FakeAuraHttpClient(request -> {
+            String path = request.uri().getPath();
+            if (path.equals("/v5/frames.json")) {
+                return json(200, "{\"frames\":[{\"id\":\"frame-1\"}]}");
+            }
+            if (path.equals("/v5/frames/frame-1/remove_asset.json")) {
+                return json(200, "{\"number_failed\":1,\"error\":\"cannot remove token-secret\"}");
+            }
+            throw new AssertionError("Unexpected request: " + request.method() + " " + request.uri());
+        });
+        AuraApiUploadAdapter adapter = new AuraApiUploadAdapter(config, httpClient, new FakeS3Uploader());
+
+        CleanupOutcome outcome = adapter.cleanup(new CleanupRequest("aura", Set.of("sink-1", "sink-2")));
+
+        assertFalse(outcome.success());
+        assertTrue(outcome.removedSinkAssetIds().isEmpty());
+        assertEquals(Set.of("sink-1", "sink-2"), outcome.failedSinkAssetIds());
+        assertTrue(outcome.error().contains("remove_asset"), outcome.error());
+        assertFalse(outcome.error().contains("token-secret"), outcome.error());
+        assertEquals(2, httpClient.requests.size());
+    }
+
+    @Test
+    void cleanup401FailsClearlyWithoutRetryLoop() {
+        AuraApiConfig config = tokenConfig();
+        FakeAuraHttpClient httpClient = new FakeAuraHttpClient(request -> {
+            String path = request.uri().getPath();
+            if (path.equals("/v5/frames.json")) {
+                return json(200, "{\"frames\":[{\"id\":\"frame-1\"}]}");
+            }
+            return json(401, "{\"error\":\"bad token token-secret\"}");
+        });
+        AuraApiUploadAdapter adapter = new AuraApiUploadAdapter(config, httpClient, new FakeS3Uploader());
+
+        CleanupOutcome outcome = adapter.cleanup(new CleanupRequest("aura", Set.of("sink-1")));
+
+        assertFalse(outcome.success());
+        assertTrue(outcome.removedSinkAssetIds().isEmpty());
+        assertEquals(Set.of("sink-1"), outcome.failedSinkAssetIds());
+        assertTrue(outcome.error().contains("401"), outcome.error());
+        assertFalse(outcome.error().contains("token-secret"), outcome.error());
+        assertEquals(2, httpClient.requests.size());
     }
 
     private UploadRequest uploadRequest() {

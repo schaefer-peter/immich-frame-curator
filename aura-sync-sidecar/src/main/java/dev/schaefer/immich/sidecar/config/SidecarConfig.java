@@ -19,7 +19,29 @@ public interface SidecarConfig {
 
     Optional<String> adapter();
 
+    Upload upload();
+
+    Cleanup cleanup();
+
     Aura aura();
+
+    interface Upload {
+
+        @WithDefault("2000")
+        long delayBetweenAssetsMs();
+
+        @WithDefault("3")
+        int maxAttempts();
+
+        @WithDefault("2000,4000,8000")
+        String retryBackoffMs();
+    }
+
+    interface Cleanup {
+
+        @WithDefault("1.0")
+        double minSuccessRatio();
+    }
 
     interface Aura {
 
